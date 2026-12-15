@@ -72,12 +72,38 @@ esac
 EOF
   cat >"$T/bin/wg" <<'EOF'
 #!/bin/bash
+F=${FAKE:?}
 case "$1" in
-  genkey) head -c32 /dev/urandom | base64 ;;
-  pubkey) read -r k; printf '%s' "$k" | sha256sum | cut -c1-43 | tr -d '\n'; echo "=" ;;
-  show) [[ $2 == interfaces ]] && cat "${FAKE:?}/links" ;;
+  genkey|genpsk) head -c32 /dev/urandom | base64 ;;
+  pubkey) read -r k; h=$(printf '%s' "$k" | sha256sum | cut -c1-64); printf "$(sed 's/../\\x&/g' <<<"$h")" | base64 ;;
+  show)
+    if [[ $2 == interfaces ]]; then cat "$F/links"
+    elif [[ $2 == all && $3 == peers ]]; then awk '{print $1 "\t" $2}' "$F/peers"
+    elif [[ $3 == allowed-ips ]]; then awk -v i="$2" '$1 == i {print $2 "\t" $3}' "$F/peers"
+    fi ;;
+  set)
+    echo "wg $*" >>"$F/log"
+    if [[ " $* " == *" remove "* ]]; then awk -v k="$4" '$2 != k' "$F/peers" >"$F/peers.n"; mv "$F/peers.n" "$F/peers"; exit 0; fi
+    [[ -n ${FAKE_WG_SET_FAIL:-} ]] && { echo "fake wg set failure" >&2; exit 1; }
+    psk=""; ips=""; a=("$@")
+    for ((j=0; j<${#a[@]}; j++)); do
+      [[ ${a[j]} == preshared-key ]] && psk=$(cat "${a[j+1]}")
+      [[ ${a[j]} == allowed-ips ]] && ips=${a[j+1]}
+    done
+    printf '%s %s %s %s\n' "$2" "$4" "$ips" "$psk" >>"$F/peers" ;;
 esac
 EOF
+  cat >"$T/bin/curl" <<'EOF'
+#!/bin/bash
+echo "curl $*" >>"${FAKE:?}/log"
+[[ -s $FAKE/public_ip ]] && { cat "$FAKE/public_ip"; exit 0; }
+exit 6
+EOF
+  cat >"$T/bin/qrencode" <<'EOF'
+#!/bin/bash
+cat >/dev/null; echo "FAKE-QR-CODE"
+EOF
+  echo 203.0.113.7 >"$FAKE/public_ip"; : >"$FAKE/peers"
   cat >"$T/bin/iptables" <<'EOF'
 #!/bin/bash
 exit 0
@@ -267,6 +293,158 @@ echo "== 10 missing packages"
 new_scenario; rm "$T/bin/wg"
 PATH="$T/bin:/usr/bin:/bin" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT="$T/in" bash "$SCRIPT" -y >"$T/out" 2>&1 </dev/null; RC=$?
 check "wg missing: plan lists package install, apt-get called, then fails safely at keygen (no fake wg)" "grep -q 'install wireguard' $T/out && grep -q 'apt-get install' $FAKE/log && [[ -z \$(ls $WG_DIR) ]]"
+
+# ============================================================ clients (-c)
+# a valid-looking client public key that is not on the server
+KEYA=$(head -c32 /dev/urandom | base64)
+peerline() { grep -A4 "^# Client: $1 " "$WG_DIR/$2.conf"; }
+
+echo "== 11 -c with no server set up"
+new_scenario; run -c laptop -y
+check "refused, tells to set up a server first" "[[ $RC -ne 0 ]] && grep -q 'Set one up first' $T/out"
+check "nothing created" "[[ -z \$(ls -A $WG_DIR) ]] && [[ ! -s $FAKE/log ]]"
+
+echo "== 12 -c on one server, generated keys, -y"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; orig=$(cat "$WG_DIR/wg0.conf"); osize=$(stat -c %s "$WG_DIR/wg0.conf")
+run -c laptop -y
+CF=$WG_DIR/clients/wg0/laptop.conf
+check "exit 0" "[[ $RC -eq 0 ]]"
+check "client file created, mode 600" "[[ \$(stat -c %a $CF) == 600 ]]"
+check "clients dirs are mode 700" "[[ \$(stat -c %a $WG_DIR/clients $WG_DIR/clients/wg0 | sort -u) == 700 ]]"
+check "next free IP is .3 (.1 server, .2 existing peer)" "grep -qx 'Address = 10.8.0.3/32' $CF"
+check "client has a real private key" "grep -Eq '^PrivateKey = [A-Za-z0-9+/]{43}=$' $CF"
+check "client endpoint = detected public IP + wg0 port" "grep -qx 'Endpoint = 203.0.113.7:51820' $CF"
+check "client server-key = wg0's public key" "[[ \$(grep '^PublicKey' $CF | sed 's/.*= //') == \$(printf EXISTINGSECRETwg0 | FAKE=$FAKE $T/bin/wg pubkey) ]]"
+check "client full tunnel, keepalive, DNS" "grep -qx 'AllowedIPs = 0.0.0.0/0' $CF && grep -qx 'PersistentKeepalive = 25' $CF && grep -qx 'DNS = 1.1.1.1, 1.0.0.1' $CF"
+check "server conf: original content untouched (only appended)" "[[ \"\$(head -c $osize $WG_DIR/wg0.conf)\" == \"$orig\" ]]"
+cpub=$(printf '%s\n' "$(grep '^PrivateKey' "$CF" | sed 's/.*= //')" | FAKE="$FAKE" "$T/bin/wg" pubkey)
+check "server peer block has the client's public key and /32" "peerline laptop wg0 | grep -qx 'PublicKey = $cpub' && peerline laptop wg0 | grep -qx 'AllowedIPs = 10.8.0.3/32'"
+check "preshared key identical on both sides" "[[ -n \$(grep '^PresharedKey' $CF) ]] && [[ \$(grep '^PresharedKey' $CF) == \$(peerline laptop wg0 | grep '^PresharedKey') ]]"
+check "added live with wg set (no restart)" "grep -q '^wg set wg0 peer $cpub preshared-key .* allowed-ips 10.8.0.3/32' $FAKE/log && ! grep -q 'systemctl' $FAKE/log"
+check "live psk = file psk" "[[ \$(awk '{print \$4}' $FAKE/peers) == \$(grep '^PresharedKey' $CF | sed 's/.*= //') ]]"
+check "QR code shown" "grep -q FAKE-QR-CODE $T/out"
+check "hint to delete the file" "grep -q 'sudo rm $CF' $T/out"
+check "wg0 key files untouched" "[[ \$(cat $WG_DIR/wg0.key) == OLDKEYwg0 ]]"
+check "no leftover temp files" "[[ -z \$(find $WG_DIR -name '.wgsetup.*') ]]"
+
+echo "== 13 duplicate name, next client"
+before=$(snapshot); : >"$FAKE/log"; run -c laptop -y
+check "same name refused" "[[ $RC -ne 0 ]] && grep -q 'already exists' $T/out"
+check "nothing changed" "[[ \"\$(snapshot)\" == \"$before\" ]] && [[ ! -s $FAKE/log ]]"
+rm "$CF"; run -c laptop -y
+check "name still refused after the client file was deleted (found in wg0.conf)" "[[ $RC -ne 0 ]] && grep -q 'already in' $T/out"
+run -c phone -y
+check "second client gets .4" "grep -qx 'Address = 10.8.0.4/32' $WG_DIR/clients/wg0/phone.conf"
+: >"$FAKE/peers"; run -c tablet -y
+check "third client gets .5 even with the live table empty (reads wg0.conf)" "grep -qx 'Address = 10.8.0.5/32' $WG_DIR/clients/wg0/tablet.conf"
+echo "wg0 LIVEONLYKEY 10.8.0.6/32 x" >>"$FAKE/peers"; run -c tv -y
+check "skips an address used only in the live interface (.6), takes .7" "grep -qx 'Address = 10.8.0.7/32' $WG_DIR/clients/wg0/tv.conf"
+
+echo "== 14 -k: client's own public key"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820
+run -c laptop -k "$KEYA" -y
+CF=$WG_DIR/clients/wg0/laptop.conf
+check "exit 0" "[[ $RC -eq 0 ]]"
+check "placeholder instead of a private key" "grep -qx \"PrivateKey = <paste the client's private key here>\" $CF"
+check "server peer uses the given key" "peerline laptop wg0 | grep -qxF 'PublicKey = $KEYA'"
+check "no QR code, no delete hint" "! grep -q FAKE-QR-CODE $T/out && ! grep -q 'sudo rm' $T/out"
+before=$(snapshot)
+run -c other -k "$KEYA" -y
+check "key already used by a peer refused" "[[ $RC -ne 0 ]] && grep -q 'already used' $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
+run -c other -k "not-a-key" -y
+check "malformed key refused" "[[ $RC -ne 0 ]] && grep -q 'not a WireGuard public key' $T/out"
+run -c other -k "${KEYA%?}" -y
+check "43-character key refused" "[[ $RC -ne 0 ]]"
+run -c other -k "$(printf EXISTINGSECRETwg0 | FAKE="$FAKE" "$T/bin/wg" pubkey)" -y
+check "server's own key refused" "[[ $RC -ne 0 ]] && grep -q 'already used' $T/out"
+check "nothing changed by refused keys" "[[ \"\$(snapshot)\" == \"$before\" ]]"
+
+echo "== 15 interactive key question"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; KEYB=$(head -c32 /dev/urandom | base64)
+printf 'garbage\n%s\ny\n' "$KEYB" >"$T/in"; run -c laptop
+check "bad paste re-asked, then the good key used" "[[ $RC -eq 0 ]] && grep -q 'Try again' $T/out && peerline laptop wg0 | grep -qxF 'PublicKey = $KEYB'"
+printf '\ny\n' >"$T/in"; run -c phone
+check "Enter generates a key pair" "[[ $RC -eq 0 ]] && grep -Eq '^PrivateKey = [A-Za-z0-9+/]{43}=$' $WG_DIR/clients/wg0/phone.conf"
+printf 'x\nx\nx\n' >"$T/in"; before=$(snapshot); run -c tablet
+check "3 bad pastes: stops, nothing changed" "[[ $RC -ne 0 ]] && [[ \"\$(snapshot)\" == \"$before\" ]]"
+printf '\nn\n' >"$T/in"; run -c tablet
+check "answering n at the plan changes nothing" "[[ $RC -eq 0 ]] && grep -q Cancelled $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
+printf '\n\n' >"$T/in"; run -c tablet
+check "Enter at the plan = no" "[[ \"\$(snapshot)\" == \"$before\" ]]"
+PATH="$T/bin:/usr/bin:/bin" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT=/nonexistent/tty bash "$SCRIPT" -c tablet >"$T/out" 2>&1 </dev/null; RC=$?
+check "no terminal and no -y: aborts, changes nothing" "[[ $RC -ne 0 ]] && grep -q 'no terminal' $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
+
+echo "== 16 several interfaces"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; existing_wg wg1 10.8.1.1/24 51821; before=$(snapshot)
+run -c laptop -y
+check "-y without -n refused, says to use -n" "[[ $RC -ne 0 ]] && grep -q -- '-n' $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
+check "lists the interfaces" "grep -q 'wg0 .*10.8.0.1/24' $T/out && grep -q 'wg1 .*10.8.1.1/24' $T/out"
+run -c laptop -n wg1 -y
+CF=$WG_DIR/clients/wg1/laptop.conf
+check "-n wg1: address from wg1's subnet" "grep -qx 'Address = 10.8.1.3/32' $CF"
+check "-n wg1: endpoint uses wg1's port" "grep -qx 'Endpoint = 203.0.113.7:51821' $CF"
+check "-n wg1: server key is wg1's" "[[ \$(grep '^PublicKey' $CF | sed 's/.*= //') == \$(printf EXISTINGSECRETwg1 | FAKE=$FAKE $T/bin/wg pubkey) ]]"
+check "-n wg1: wg0.conf untouched" "[[ \"\$(snapshot | grep 'wg0.conf')\" == \"\$(echo \"$before\" | grep 'wg0.conf')\" ]]"
+printf '2\n\ny\n' >"$T/in"; run -c phone
+check "interactive choice 2 -> wg1" "[[ -f $WG_DIR/clients/wg1/phone.conf ]]"
+printf '7\nwg0\n\ny\n' >"$T/in"; run -c tablet
+check "invalid choice re-asked, name accepted" "grep -q 'Not one of' $T/out && [[ -f $WG_DIR/clients/wg0/tablet.conf ]]"
+run -c laptop -n wg5 -y
+check "unknown -n refused and lists choices" "[[ $RC -ne 0 ]] && grep -q 'not a WireGuard server interface' $T/out"
+check "same client name is allowed on another interface" "run -c laptop -n wg0 -y; [[ \$RC -eq 0 && -f $WG_DIR/clients/wg0/laptop.conf ]]"
+
+echo "== 17 -i client address"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; before=$(snapshot)
+run -c a -i 10.8.0.2 -y;   check "taken by a peer refused" "[[ $RC -ne 0 ]] && grep -q 'already used' $T/out"
+run -c a -i 10.8.0.1 -y;   check "server address refused" "[[ $RC -ne 0 ]] && grep -q 'already used' $T/out"
+run -c a -i 10.8.0.0 -y;   check "network address refused" "[[ $RC -ne 0 ]] && grep -q 'not a usable' $T/out"
+run -c a -i 10.8.0.255 -y; check "broadcast refused" "[[ $RC -ne 0 ]]"
+run -c a -i 10.9.0.5 -y;   check "outside the subnet refused" "[[ $RC -ne 0 ]] && grep -q 'not a usable' $T/out"
+run -c a -i 10.8.0.300 -y; check "junk refused" "[[ $RC -ne 0 ]]"
+check "nothing changed by refused -i" "[[ \"\$(snapshot)\" == \"$before\" ]]"
+run -c a -i 10.8.0.50/32 -y; check "free -i used (with /32)" "grep -qx 'Address = 10.8.0.50/32' $WG_DIR/clients/wg0/a.conf"
+
+echo "== 18 endpoint"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820
+run -c a -e vpn.example.com -y; check "-e host keeps the port" "grep -qx 'Endpoint = vpn.example.com:51820' $WG_DIR/clients/wg0/a.conf"
+check "-e: no IP lookup made" "! grep -q '^curl' $FAKE/log"
+run -c b -e 198.51.100.4:443 -y; check "-e host:port" "grep -qx 'Endpoint = 198.51.100.4:443' $WG_DIR/clients/wg0/b.conf"
+run -c c -e 'bad host!' -y; check "bad -e refused" "[[ $RC -ne 0 ]]"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; sed -i 's/192.168.1.10/198.51.100.20/' "$FAKE/addr"
+run -c a -y; check "public IP on the default interface used directly, no lookup" "grep -qx 'Endpoint = 198.51.100.20:51820' $WG_DIR/clients/wg0/a.conf && ! grep -q '^curl' $FAKE/log"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; : >"$FAKE/public_ip"
+run -c a -y; check "lookup fails: local IP used with a warning" "[[ $RC -eq 0 ]] && grep -qx 'Endpoint = 192.168.1.10:51820' $WG_DIR/clients/wg0/a.conf && grep -q 'private address' $T/out"
+
+echo "== 19 failure undoes the client"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; before=$(snapshot)
+FAKE_WG_SET_FAIL=1 run -c laptop -y
+check "script failed" "[[ $RC -ne 0 ]]"
+check "wg0.conf byte-identical again, client file removed" "[[ \"\$(snapshot)\" == \"$before\" ]]"
+check "live peer removed" "grep -q '^wg set wg0 peer .* remove' $FAKE/log && [[ ! -s $FAKE/peers ]]"
+
+echo "== 20 interface down, odd config, qrencode missing, -d"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; : >"$FAKE/links"
+run -c laptop -y
+check "down: peer persisted, no wg set, tells how to start" "[[ $RC -eq 0 ]] && peerline laptop wg0 | grep -q AllowedIPs && ! grep -q '^wg set' $FAKE/log && grep -q 'systemctl start wg-quick@wg0' $T/out"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; printf 'AllowedIPs = 10.8.0.9/32' >>"$WG_DIR/wg0.conf"
+run -c laptop -y
+check "config without final newline: new block starts on its own line" "grep -qx 'AllowedIPs = 10.8.0.9/32' $WG_DIR/wg0.conf && grep -q '^# Client: laptop' $WG_DIR/wg0.conf"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; rm "$T/bin/qrencode"
+run -c laptop -y
+check "qrencode missing: apt-get installs it, client still added" "[[ $RC -eq 0 ]] && grep -q 'apt-get install -y -qq qrencode' $FAKE/log"
+run -c phone -d 9.9.9.9,149.112.112.112 -y
+check "-d sets client DNS" "grep -qx 'DNS = 9.9.9.9, 149.112.112.112' $WG_DIR/clients/wg0/phone.conf"
+
+echo "== 21 option checks"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; before=$(snapshot)
+run -k "$KEYA" -y;         check "-k without -c refused" "[[ $RC -ne 0 ]] && grep -q 'only used with -c' $T/out"
+run -e 1.2.3.4 -y;         check "-e without -c refused" "[[ $RC -ne 0 ]]"
+run -c a -p 51820 -y;      check "-p with -c refused" "[[ $RC -ne 0 ]] && grep -q 'server setup' $T/out"
+run -c 'bad name' -y;      check "bad client name refused" "[[ $RC -ne 0 ]] && grep -q 'invalid client name' $T/out"
+run -c '../x' -y;          check "path-like client name refused" "[[ $RC -ne 0 ]]"
+check "nothing changed by refused options" "[[ \"\$(snapshot)\" == \"$before\" ]]"
+new_scenario; run -y
+check "server setup now points to -c for clients" "grep -q -- '-c CLIENT_NAME -n wg0' $T/out"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
