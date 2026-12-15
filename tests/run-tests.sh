@@ -11,7 +11,11 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1   [$2]"; fi; }
 # ---- scenario builder -------------------------------------------------------
 new_scenario() {
   T=$(mktemp -d /tmp/wgtest.XXXXXX)
-  mkdir -p "$T/wg" "$T/sysctl.d" "$T/fake" "$T/bin"
+  mkdir -p "$T/wg" "$T/sysctl.d" "$T/fake" "$T/bin" "$T/sys"
+  # system tools, minus the ones that are faked or must look missing, so the
+  # result does not depend on what the test machine has installed
+  ln -s /usr/bin/* "$T/sys/" 2>/dev/null; ln -s /bin/* "$T/sys/" 2>/dev/null
+  for x in wg wg-quick qrencode curl wget ip ss ufw systemctl sysctl iptables apt-get; do rm -f "$T/sys/$x"; done
   chmod 700 "$T/wg"
   WG_DIR=$T/wg; SYSCTL_DIR=$T/sysctl.d; FAKE=$T/fake
   # a typical server: eth0 on 192.168.1.0/24 (also the default route), loopback
@@ -131,7 +135,7 @@ snapshot() { (cd "$WG_DIR" && find . -type f ! -name '.wgsetup.*' | sort | xargs
 
 # run ARGS... : answers come from $T/in
 run() {
-  PATH="$T/bin:/usr/bin:/bin" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" \
+  PATH="$T/bin:$T/sys" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" \
     SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR $T/sysctl.conf" WG_SETUP_INPUT="$T/in" \
     bash "$SCRIPT" "$@" >"$T/out" 2>&1 </dev/null
   RC=$?
@@ -244,7 +248,7 @@ new_scenario; printf 'Y\n' >"$T/in"; run
 check "'Y' proceeds" "[[ -f $WG_DIR/wg0.conf ]]"
 new_scenario; : >"$T/in"; run
 check "EOF on input = no" "[[ ! -e $WG_DIR/wg0.conf ]]"
-PATH="$T/bin:/usr/bin:/bin" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT=/nonexistent/tty bash "$SCRIPT" >"$T/out" 2>&1 </dev/null; RC=$?
+PATH="$T/bin:$T/sys" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT=/nonexistent/tty bash "$SCRIPT" >"$T/out" 2>&1 </dev/null; RC=$?
 check "no terminal and no -y: aborts, says so, changes nothing" "[[ $RC -ne 0 ]] && grep -q 'no terminal' $T/out && [[ -z \$(ls $WG_DIR) ]]"
 
 # ---- 7 ufw behaviour ---------------------------------------------------------
@@ -291,7 +295,7 @@ check "pre-existing identical ufw rule is NOT deleted on rollback" "! grep -q '^
 # ---- 10 missing tools ---------------------------------------------------------
 echo "== 10 missing packages"
 new_scenario; rm "$T/bin/wg"
-PATH="$T/bin:/usr/bin:/bin" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT="$T/in" bash "$SCRIPT" -y >"$T/out" 2>&1 </dev/null; RC=$?
+PATH="$T/bin:$T/sys" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT="$T/in" bash "$SCRIPT" -y >"$T/out" 2>&1 </dev/null; RC=$?
 check "wg missing: plan lists package install, apt-get called, then fails safely at keygen (no fake wg)" "grep -q 'install wireguard' $T/out && grep -q 'apt-get install' $FAKE/log && [[ -z \$(ls $WG_DIR) ]]"
 
 # ============================================================ clients (-c)
@@ -371,7 +375,7 @@ printf '\nn\n' >"$T/in"; run -c tablet
 check "answering n at the plan changes nothing" "[[ $RC -eq 0 ]] && grep -q Cancelled $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
 printf '\n\n' >"$T/in"; run -c tablet
 check "Enter at the plan = no" "[[ \"\$(snapshot)\" == \"$before\" ]]"
-PATH="$T/bin:/usr/bin:/bin" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT=/nonexistent/tty bash "$SCRIPT" -c tablet >"$T/out" 2>&1 </dev/null; RC=$?
+PATH="$T/bin:$T/sys" FAKE="$FAKE" WG_SETUP_TEST=1 WG_DIR="$WG_DIR" SYSCTL_DIR="$SYSCTL_DIR" SYSCTL_SCAN="$SYSCTL_DIR" WG_SETUP_INPUT=/nonexistent/tty bash "$SCRIPT" -c tablet >"$T/out" 2>&1 </dev/null; RC=$?
 check "no terminal and no -y: aborts, changes nothing" "[[ $RC -ne 0 ]] && grep -q 'no terminal' $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
 
 echo "== 16 several interfaces"
