@@ -37,6 +37,52 @@ curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-
 echo "c3334f7e75e2ed6d7db9dc5ef094cbbc1498e2e2f9c0f7beb0fbf9eb01c8fd82  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
+## Examples with every option
+
+Every option has a sensible default, so you rarely need them all. These two commands show everything at once.
+
+**Server setup:**
+
+```bash
+sudo bash wg-server-setup.sh -n wg1 -p 51821 -i 10.8.5.1/24 -y
+```
+
+- `-n wg1`: name of the **new** interface (must not exist yet)
+- `-p 51821`: UDP port to listen on
+- `-i 10.8.5.1/24`: the server's VPN address, which also sets the subnet `10.8.5.0/24`
+- `-y`: accept the plan and the ufw rules without asking
+
+**Adding a client:**
+
+```bash
+sudo bash wg-server-setup.sh -c laptop -n wg1 -k 'xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=' -i 10.8.5.20 -e vpn.example.com:51821 -d 9.9.9.9,149.112.112.112 -a 10.8.5.0/24,192.168.1.0/24 -y
+```
+
+- `-c laptop`: client name
+- `-n wg1`: the **existing** server interface to add it to
+- `-k '...'`: the client's own public key, so no private key is made or stored on the server (the client file gets a placeholder instead). The key above is only an example: use the real one from the device (`wg pubkey` on Linux, or shown in the WireGuard app). Leave `-k` out to have the server generate a key pair and show a QR code.
+- `-i 10.8.5.20`: the client's VPN address (must be free and inside wg1's subnet)
+- `-e vpn.example.com:51821`: the endpoint the client connects to (a host name or IP, optionally with a port)
+- `-d 9.9.9.9,149.112.112.112`: DNS servers for the client (`-d none` leaves out the DNS line)
+- `-a 10.8.5.0/24,192.168.1.0/24`: split tunnel, so only these networks go through the VPN (default: everything)
+- `-y`: no questions, and any missing ufw rules are added
+
+**Listing and removing clients:**
+
+```bash
+sudo bash wg-server-setup.sh -l                    # list all clients
+sudo bash wg-server-setup.sh -r laptop -n wg1 -y   # remove a client
+```
+
+**`-n` and `-i` depend on the mode.** `-c` (or `-r`) switches the command to client mode, and these two options change meaning with it:
+
+| Option | Server setup (no `-c`/`-r`) | With `-c` or `-r` |
+|---|---|---|
+| `-n` | name of the **new** interface to create (must not exist) | the **existing** server interface to use |
+| `-i` | the server's VPN address and subnet, e.g. `10.8.5.1/24` | the client's VPN address, e.g. `10.8.5.20` (`-c` only) |
+
+Using one in the wrong sense fails safely: setup refuses an existing interface name, and `-c` refuses an interface that does not exist.
+
 ## Server setup
 
 ```
