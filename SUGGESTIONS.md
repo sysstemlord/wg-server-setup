@@ -227,3 +227,17 @@ Suggestion: check `ufw status` for an existing rule first and skip `ufw allow`
 (and its comment) entirely when it is already there.
 
 > **Response (fixed):** Before `ufw allow`, the script checks `ufw status` for an existing ALLOW rule for that port (udp or any protocol, v4 or v6). If there is one, it skips `ufw allow` entirely and says so, so the rule and its comment are untouched. The route rule is still added (it names the new interface).
+
+---
+
+# Round 2 regressions (fixed in ac2ef2c)
+
+The round 2 fix for R2-1 reintroduced three issues fixed in round 1, plus one new problem:
+
+- **#4 (language):** the new PostUp ran `ufw status` without `LC_ALL=C`. With a translated ufw, it would miss that ufw is active and add the FORWARD rules anyway, which is the R2-1 bypass again. Fixed in the PostUp and in the script's own `ufw_active` check (that one never had it).
+- **#5 (outbound interface):** forwarding was tied to the default interface again (looked up at PostUp time). R2-1's main concern, bypassing ufw, is already solved by skipping the rules while ufw is active, and you withdrew the Docker part. So the FORWARD rules are back to interface-only (`-i wgN`, replies `-o wgN`).
+- **#10 (key left in a temp file):** `-r`'s temporary full-config copy holds the server's private key. A kill right after the change, or during the copy, could leave it behind, and a half-written copy could have been restored. Now it is always removed, and only a complete copy is ever restored.
+- **New, not a regression: PostDown deleted rules that weren't ours.** The pattern match in PostDown removed any `-i wgN -o X -j ACCEPT` rule, including ones you added yourself. Every rule is now tagged `wg-server-setup-wgN`, and PostDown deletes only exact tagged rules.
+- Also: an existing ufw port rule now only counts as "already allowed" if it allows Anywhere.
+
+**Why it happened:** the round 2 tests checked the config text, not what the hooks do, and nothing checked the round 1 guarantees against the new code. New tests run the real PostUp/PostDown commands against a stateful fake iptables. They cover no pile-up, full cleanup, your own rules surviving, ufw active in English and German, no interface name, and the `-r` temp copy. These checks fail on the round 2 script and pass now (214 checks). The same hooks were also run with real iptables in a network namespace.
