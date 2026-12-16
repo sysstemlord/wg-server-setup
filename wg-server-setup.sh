@@ -43,6 +43,9 @@ else
 fi
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
+# Root is required, except in test mode (WG_SETUP_TEST): the tests use fake
+# tools and temporary folders and never touch the real system.
+is_root() { [[ -n ${WG_SETUP_TEST:-} || $EUID -eq 0 ]]; }
 warn() { echo "WARNING: $*" >&2; }
 info() { echo "==> $*"; }
 
@@ -923,26 +926,26 @@ main() {
   fi
   if (( DO_LIST )); then
     [[ -z $REQ_PORT$REQ_ADDR$REQ_NAME ]] || die "-l takes no other options (see -h)"
-    [[ $EUID -eq 0 ]] || die "run as root, e.g. sudo $0 -l"
+    is_root || die "run as root, e.g. sudo $0 -l"
     list_clients
     return
   fi
   if (( HAVE_R )); then
     [[ -z $REQ_PORT$REQ_ADDR ]] || die "-r only takes -n and -y (see -h)"
-    [[ $EUID -eq 0 ]] || die "run as root, e.g. sudo $0 -r $REQ_REMOVE"
+    is_root || die "run as root, e.g. sudo $0 -r $REQ_REMOVE"
     take_lock
     remove_client "$REQ_REMOVE" "$REQ_NAME"
     return
   fi
   if (( HAVE_C )); then
     [[ -z $REQ_PORT ]] || die "-p is for server setup. With -c, set the endpoint port with -e HOST:PORT"
-    [[ $EUID -eq 0 ]] || die "run as root, e.g. sudo $0 -c $REQ_CLIENT"
+    is_root || die "run as root, e.g. sudo $0 -c $REQ_CLIENT"
     take_lock
     add_client "$REQ_CLIENT" "$REQ_NAME" "$HAVE_K" "$REQ_KEY" "$REQ_ADDR" "$HAVE_E" "$REQ_ENDPOINT" "$HAVE_D" "$REQ_DNS" "$HAVE_A" "$REQ_ALLOWED"
     return
   fi
 
-  [[ $EUID -eq 0 ]] || die "run as root, e.g. sudo $0"
+  is_root || die "run as root, e.g. sudo $0"
   take_lock
   command -v ip >/dev/null || die "the 'ip' command is required (package iproute2)"
   command -v ss >/dev/null || die "the 'ss' command is required (package iproute2)"

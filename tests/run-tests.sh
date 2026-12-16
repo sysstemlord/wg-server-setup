@@ -665,6 +665,19 @@ check "German ufw: still seen as active, rules offered and added" "grep -q '^ufw
 new_scenario; ufwst "51820/udp                  ALLOW       Anywhere" >"$FAKE/ufw_status"; FAKE_UFW_GERMAN=1 run -y
 check "German ufw: existing rule still recognised (LC_ALL=C)" "! grep -q '^ufw allow 51820/udp' $FAKE/log"
 
+echo "== 35 root check (R4-2)"
+new_scenario
+if [[ $EUID -ne 0 ]]; then
+  PATH="$T/bin:$T/sys" bash "$SCRIPT" -l >"$T/out" 2>&1 </dev/null; RC=$?
+  check "outside test mode a normal user is refused" "[[ $RC -ne 0 ]] && grep -q 'run as root' $T/out"
+elif command -v runuser >/dev/null && id nobody >/dev/null 2>&1; then
+  cp "$SCRIPT" "$T/s.sh"; chmod 755 "$T" "$T/s.sh"
+  runuser -u nobody -- bash "$T/s.sh" -l >"$T/out" 2>&1 </dev/null; RC=$?
+  check "outside test mode a normal user is refused" "[[ $RC -ne 0 ]] && grep -q 'run as root' $T/out"
+else
+  echo "  SKIP  root check (no runuser/nobody)"
+fi
+
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
 rm -rf /tmp/wgtest.* 2>/dev/null
