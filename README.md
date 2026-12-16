@@ -33,8 +33,8 @@ sudo bash wg-server-setup.sh -r laptop
 To be sure you run exactly the reviewed version, download it from a fixed commit and check its SHA-256:
 
 ```bash
-curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/ba1908e5467122564276aeb9dc89b8262f431fd4/wg-server-setup.sh
-echo "17b4b0f74fa6a8c189f956298c311b1d991a16250d4775f99af31f88bc0f8d21  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
+curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/93177181863d2249faebc0acf40e74a0abf13922/wg-server-setup.sh
+echo "7b63abe57a80eec04d16409de24f5fc509a1297a86f7c9409fa0c924133a507e  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
 ## Server setup
@@ -56,7 +56,8 @@ What it does:
 - Installs `wireguard` and `iptables` if they are missing.
 - Creates a new key pair for the interface (`/etc/wireguard/wgN.key`, `wgN.pub`) and `wgN.conf`, all mode 600.
 - Turns on IPv4 forwarding and makes it persistent with its own `/etc/sysctl.d/99-wireguard-wgN.conf` (other sysctl files are not trusted, because a later one can switch it off).
-- Adds NAT for the VPN subnet and `FORWARD` accept rules for the interface in the config's `PostUp`/`PostDown`. They are active only while the interface is up, work even when the `FORWARD` policy is `DROP` (common with Docker), are not tied to the name of the outbound interface, and are checked before adding so they never pile up.
+- Adds NAT for the VPN subnet in the config's `PostUp`/`PostDown`, active only while the interface is up and not tied to the name of the outbound interface.
+- Also in `PostUp`/`PostDown`: when ufw is **not** active at the time the interface starts, `FORWARD` accept rules from the VPN to the current default interface (plus replies), so clients get internet even when the `FORWARD` policy is `DROP` (common with Docker). When ufw is active, no such rules are added and ufw's route rule decides. All rules are checked before adding, so they never pile up.
 - Enables and starts `wg-quick@wgN`.
 
 Values you give are checked: a port in use, a subnet that overlaps a network on the server or another WireGuard interface, or an existing interface name stops the script before anything changes.
@@ -105,12 +106,12 @@ sudo bash wg-server-setup.sh -r NAME [-n IFACE] [-y]
 
 `-r` removes one client: it finds the interface that has it (asks if several do, or use `-n`), shows a plan, and after you confirm:
 
-- saves a copy of the whole config to `/etc/wireguard/backups/`,
+- saves just the removed `[Peer]` block to `/etc/wireguard/backups/` (the client's public and preshared key, no server key) and prints the one-line command to undo,
 - removes exactly that client's `[Peer]` block from `wgN.conf`,
 - removes the peer from the running interface (other clients stay connected),
-- moves the client's files to `/etc/wireguard/backups/` instead of deleting them.
+- deletes the client's files from `clients/wgN/` (a revoked private key is useless).
 
-If a step fails, the config is restored from the copy.
+If a step fails, the config is put back exactly as it was.
 
 Configs with `SaveConfig = true` lose the `# Client:` comments when the interface stops. Names still work because they are also kept in `clients/wgN/NAME.pub`; the script warns about it.
 
@@ -124,9 +125,11 @@ Configs with `SaveConfig = true` lose the `# Client:` comments when the interfac
 
 ## Firewall
 
-- **ufw active:** after the plan, it asks (default yes) to add two rules: `allow PORT/udp` and a route rule that allows forwarding from the VPN to the internet. If you say no, setup still completes and warns you that clients cannot connect until those rules exist. It never enables, resets or changes ufw defaults, and never touches SSH rules. ufw's output is read in English whatever the system language, and a rule that partly existed before (for example the IPv4 half) is never removed on rollback.
+- **ufw active:** after the plan, it asks (default yes) to add two rules: `allow PORT/udp` and a route rule that allows forwarding from the VPN to the internet. If you say no, setup still completes and warns you that clients cannot connect until those rules exist. It never enables, resets or changes ufw defaults, and never touches SSH rules. ufw's output is read in English whatever the system language, a port that an existing rule already allows is left as it is (its comment is not changed), a rule that partly existed before is never removed on rollback, and if ufw reports an error the script warns and says so in the summary.
 - **firewalld active:** it does not manage firewalld and tells you what to open.
 - **No ufw:** no ufw rules are added. The `FORWARD` and NAT rules in the config still let VPN traffic through. Remember to allow the UDP port in any cloud provider firewall too.
+
+Like any NAT VPN, clients can reach whatever the server reaches through its default interface, including its own LAN on that interface. Docker's own isolation rules still apply.
 
 ## Requirements
 
