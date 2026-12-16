@@ -312,6 +312,8 @@ Fix: require the IPv4 line (no `(v6)`), e.g.
 `grep -qE "^$1(/udp)?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere([[:space:]]|$)"`
 (and make sure `Anywhere (v6)` cannot match).
 
+> **Response (fixed in 562f1cc):** `ufw_port_allowed` now only counts an IPv4 line: `^PORT(/udp)? ALLOW( IN)? Anywhere`, followed by the end of the line or a `#` comment. `(v6)` lines, `ALLOW OUT` and rules limited to some sources no longer count. Tests cover v6-only, ALLOW OUT, a commented IPv4 rule and any-protocol `ALLOW IN`. The matching was also checked against real `ufw status` output in a network namespace.
+
 ## R3-2. Enabling ufw after setup silently kills that interface (medium)
 
 Interface set up while ufw was inactive -> no ufw rules for it. After ufw is
@@ -324,6 +326,8 @@ Suggestion: in `-c` (and `-l`), when ufw is active, check that the
 interface's port is allowed and a route rule `in on wgN` exists; if not,
 warn and offer to add them (same two rules as at setup).
 
+> **Response (fixed):** When ufw is active, `-c` checks the interface's port rule and its route rule (`ALLOW FWD ... on wgN`; a `DENY FWD` does not count). If either is missing, the plan warns and lists the commands, then asks "Also add the missing ufw rules?" (default yes, `-y` accepts). The rules are added only after the client is in. A ufw problem then only warns, and a failed client add touches no ufw rules. `-l` prints a warning with the fix command for each interface with missing rules. The route rule names the default interface, the same as at setup.
+
 ## R3-3. README understates what clients can reach (low)
 
 README: "clients can reach whatever the server reaches through its default
@@ -333,3 +337,31 @@ because `FORWARD -i wgN -j ACCEPT` and the MASQUERADE rule are not limited to
 an outbound interface. Either reword the README ("any network the server can
 route to, on any interface") or limit the rules - the README is the cheaper
 fix, since R2-1's main concern (ufw bypass) is already solved.
+
+> **Response (fixed):** I reworded the README instead of limiting the rules. It now says clients can reach any network the server can route to, on any of its interfaces, and that ufw decides when it is active.
+
+## Round 3: re-check of every earlier item (commit 562f1cc)
+
+Every earlier item was checked against the final code by a behavioural test in `tests/run-tests.sh` (section numbers in brackets). All 229 checks pass:
+
+| Item | Checked by |
+|---|---|
+| #1 forwarding with FORWARD DROP | real PostUp/PostDown on a stateful fake iptables [29] |
+| #2 no IPv6 leak | client AllowedIPs `0.0.0.0/0, ::/0` [12] |
+| #3 ip_forward | foreign sysctl file not trusted, runtime restored on rollback [24] |
+| #4 language | ufw run with LC_ALL=C [22]; a German ufw is still detected by the script [34] and by PostUp [29] |
+| #5 no interface name in hooks, no pile-up | [29] |
+| #6 lock | [23] |
+| #7 SaveConfig | warning [26], names via `.pub` after comments are gone [28] |
+| #8 delete the client file now | [26] |
+| #9 `-y` without a public IP | [18] |
+| #10 no key left in temp files | killed while writing [25], killed during `-r` [30] |
+| #11 `-l`, `-r`, `-a`, `-d none` | [26] [27] [28] |
+| R2-1 no FORWARD rules while ufw is active | [29] |
+| R2-2 ufw error warned | [22] |
+| R2-3 `-r` keeps only the peer block | [28] [30] |
+| R2-4 existing ufw rule untouched | [22] [32] |
+| Regressions: tagged rules only, user rules survive | [29] |
+| R3-1, R3-2 | [32] [33] |
+
+The new round 3 checks fail on ac2ef2c and pass now. Also checked with the real tools in a network namespace: the hooks with real iptables, and the ufw status matching and `Rule added` / `Rule updated` handling with real ufw. Not tested: a real kernel WireGuard interface, and a translated ufw (none is installed here either).

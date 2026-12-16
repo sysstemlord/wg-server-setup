@@ -33,8 +33,8 @@ sudo bash wg-server-setup.sh -r laptop
 To be sure you run exactly the reviewed version, download it from a fixed commit and check its SHA-256:
 
 ```bash
-curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/ac2ef2cb56d9c0987f20944829c68eec7ef5e873/wg-server-setup.sh
-echo "c2164905623dc082490fc0854f7805e505d691e318f55e741ae9b43d42853742  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
+curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/562f1cc7613b660bb7bae61aaf32d66433695c3b/wg-server-setup.sh
+echo "e9309fa48e8ec4b0f7921e3bfa58595f1ea0ee0180bc537de51843d745496bf7  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
 ## Server setup
