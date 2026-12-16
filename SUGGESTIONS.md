@@ -168,3 +168,51 @@ private key and all preshared keys), and moves the removed client's `.conf`
 private key accumulate. Consider backing up only the removed `[Peer]` block,
 deleting the revoked client's private key (it is useless after revocation),
 or at least telling the user where the backups are and that they contain keys.
+
+---
+
+# Round 2 - VM test results (commit ceebba7)
+
+Tested on a real system: LMDE 7 VM (Debian-based), Docker running (FORWARD
+policy DROP), later with ufw enabled. The "client" was a network namespace
+connected to the VM by a veth pair, so its only route to the internet was the
+WireGuard tunnel. Result: **34/34 checks passed.**
+
+Verified working:
+
+- Server setup with `-y` installs wireguard, creates wg0, the sysctl file,
+  mode-600 key/config files, enables `wg-quick@wg0`.
+- Client add (`-d none`, `-e`): `AllowedIPs = 0.0.0.0/0, ::/0`, no DNS line,
+  peer added live; the client reaches the internet through the tunnel
+  despite Docker's FORWARD DROP policy (fix #1 confirmed).
+- Restarting the interface twice: exactly 2 FORWARD rules and 1 MASQUERADE
+  rule; stopping it removes them all; the client works again after restart.
+- Lock: a second run is refused while the lock is held.
+- `-l` shows the client with its handshake; `-r` removes it live and from the
+  config, writes the backup, the client loses access, the name is reusable.
+- With ufw active: setup of wg1 and a client on it work.
+- Forced rollback (systemctl enable made to fail): wg2 files and temp files
+  are gone, the new ufw route rule is removed, the pre-existing ufw port rule
+  is kept.
+
+## Correction to R2-1
+
+- The ufw bypass is **confirmed**: with `ufw route insert 1 deny in on wg1`
+  the client still had internet, because the PostUp `FORWARD -i %i -j ACCEPT`
+  sits above ufw's chains.
+- The Docker part is **withdrawn**: the VPN client could NOT reach an
+  unpublished container port (172.17.0.2:8080). Docker's own rules still
+  isolated it.
+- Still true: VPN clients can reach the server's LAN (10.0.2.2 answered
+  ping). That is normal for a NAT VPN, but worth stating in the README.
+
+## R2-4. Pre-existing ufw rule gets relabelled (low, new)
+
+When the port rule already exists, ufw replies `Rule updated` and replaces
+the rule's comment with `wireguard wgN`. The script correctly does not delete
+it on rollback, but the user's rule now carries a label pointing at an
+interface that may not exist (after a rollback it never did). Anyone later
+cleaning up "wireguard wgN" rules would delete the user's own rule.
+
+Suggestion: check `ufw status` for an existing rule first and skip `ufw allow`
+(and its comment) entirely when it is already there.
