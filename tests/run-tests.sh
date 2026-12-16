@@ -53,8 +53,9 @@ EOF
 #!/bin/bash
 F=${FAKE:?}
 if [[ $1 == status ]]; then cat "$F/ufw_status"; exit 0; fi
-echo "ufw $*" >>"$F/log"
-if [[ -n ${FAKE_UFW_EXISTING:-} && "$*" == *"$FAKE_UFW_EXISTING"* ]]; then echo "Skipping adding existing rule"; else echo "Rule added"; fi
+echo "ufw $*" >>"$F/log"; echo "LC_ALL=${LC_ALL:-}" >>"$F/ufw_env"
+if [[ -n ${FAKE_UFW_MIXED:-} && "$*" == *"$FAKE_UFW_MIXED"* ]]; then printf 'Skipping adding existing rule\nRule added (v6)\n'
+elif [[ -n ${FAKE_UFW_EXISTING:-} && "$*" == *"$FAKE_UFW_EXISTING"* ]]; then echo "Skipping adding existing rule"; else echo "Rule added"; fi
 EOF
   cat >"$T/bin/systemctl" <<'EOF'
 #!/bin/bash
@@ -71,6 +72,7 @@ F=${FAKE:?}
 case "$*" in
   "-n net.ipv4.ip_forward") cat "$F/ipfwd" ;;
   "-q -w net.ipv4.ip_forward=1") echo 1 >"$F/ipfwd"; echo "sysctl set ip_forward" >>"$F/log" ;;
+  "-q -w net.ipv4.ip_forward=0") echo 0 >"$F/ipfwd"; echo "sysctl restore ip_forward=0" >>"$F/log" ;;
   *) echo "fake sysctl: unhandled: $*" >&2; exit 1 ;;
 esac
 EOF
@@ -84,10 +86,12 @@ case "$1" in
     if [[ $2 == interfaces ]]; then cat "$F/links"
     elif [[ $2 == all && $3 == peers ]]; then awk '{print $1 "\t" $2}' "$F/peers"
     elif [[ $3 == allowed-ips ]]; then awk -v i="$2" '$1 == i {print $2 "\t" $3}' "$F/peers"
+    elif [[ $3 == peers ]]; then awk -v i="$2" '$1 == i {print $2}' "$F/peers"
+    elif [[ $3 == latest-handshakes ]]; then awk -v i="$2" '$1 == i {print $2 "\t" (i == "wg0" ? "'"$(date +%s)"'" : 0)}' "$F/peers"
     fi ;;
   set)
     echo "wg $*" >>"$F/log"
-    if [[ " $* " == *" remove "* ]]; then awk -v k="$4" '$2 != k' "$F/peers" >"$F/peers.n"; mv "$F/peers.n" "$F/peers"; exit 0; fi
+    if [[ " $* " == *" remove "* ]]; then [[ -n ${FAKE_WG_REMOVE_FAIL:-} ]] && exit 1; awk -v k="$4" '$2 != k' "$F/peers" >"$F/peers.n"; mv "$F/peers.n" "$F/peers"; exit 0; fi
     [[ -n ${FAKE_WG_SET_FAIL:-} ]] && { echo "fake wg set failure" >&2; exit 1; }
     psk=""; ips=""; a=("$@")
     for ((j=0; j<${#a[@]}; j++)); do
@@ -110,6 +114,7 @@ EOF
   echo 203.0.113.7 >"$FAKE/public_ip"; : >"$FAKE/peers"
   cat >"$T/bin/iptables" <<'EOF'
 #!/bin/bash
+[[ "$*" == "-S FORWARD" && -n ${FAKE_FWD_DROP:-} ]] && echo "-P FORWARD DROP"
 exit 0
 EOF
   cat >"$T/bin/apt-get" <<'EOF'
@@ -170,7 +175,8 @@ check "picked wg0" "[[ -f $WG_DIR/wg0.conf ]]"
 check "default port 51820" "[[ \$(cfg wg0 ListenPort) == 51820 ]]"
 check "default subnet 10.8.0.1/24" "[[ \$(cfg wg0 Address) == 10.8.0.1/24 ]]"
 check "key/pub/conf all mode 600" "[[ \$(stat -c %a $WG_DIR/wg0.conf $WG_DIR/wg0.key $WG_DIR/wg0.pub | sort -u) == 600 ]]"
-check "NAT rule scoped to subnet and out interface" "grep -q 'PostUp = iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE' $WG_DIR/wg0.conf"
+check "NAT rule scoped to the subnet, not tied to eth0, no duplicates" "grep -qF 'PostUp = iptables -t nat -C POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j MASQUERADE' $WG_DIR/wg0.conf && ! grep -q eth0 $WG_DIR/wg0.conf"
+check "FORWARD accept rules in PostUp and removed in PostDown" "grep -qF 'PostUp = iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -j ACCEPT' $WG_DIR/wg0.conf && grep -q 'PostUp = .*FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' $WG_DIR/wg0.conf && [[ \$(grep -c '^PostDown = iptables .*-D .*|| true\$' $WG_DIR/wg0.conf) == 3 ]]"
 check "ip forwarding file created (644)" "[[ \$(stat -c %a $SYSCTL_DIR/99-wireguard-wg0.conf) == 644 ]]"
 check "service enabled" "grep -q 'systemctl enable --now wg-quick@wg0' $FAKE/log"
 check "no ufw commands (ufw inactive)" "! grep -q '^ufw ' $FAKE/log"
@@ -181,7 +187,7 @@ check "output says no firewall rules added" "grep -q 'no active ufw' $T/out"
 # ---- 2 existing wg0: auto picks wg1, nothing of wg0 changes -----------------
 echo "== 2 existing wg0 on 51820 / 10.8.0.1/24"
 new_scenario; existing_wg wg0 10.8.0.1/24 51820; echo 1 >"$FAKE/ipfwd"
-echo "net.ipv4.ip_forward=1" >"$T/sysctl.conf"
+echo "net.ipv4.ip_forward=1" >"$SYSCTL_DIR/99-wireguard-wg0.conf"
 before=$(snapshot); run -y
 check "exit 0" "[[ $RC -eq 0 ]]"
 check "new interface is wg1" "[[ -f $WG_DIR/wg1.conf ]]"
@@ -319,7 +325,7 @@ check "next free IP is .3 (.1 server, .2 existing peer)" "grep -qx 'Address = 10
 check "client has a real private key" "grep -Eq '^PrivateKey = [A-Za-z0-9+/]{43}=$' $CF"
 check "client endpoint = detected public IP + wg0 port" "grep -qx 'Endpoint = 203.0.113.7:51820' $CF"
 check "client server-key = wg0's public key" "[[ \$(grep '^PublicKey' $CF | sed 's/.*= //') == \$(printf EXISTINGSECRETwg0 | FAKE=$FAKE $T/bin/wg pubkey) ]]"
-check "client full tunnel, keepalive, DNS" "grep -qx 'AllowedIPs = 0.0.0.0/0' $CF && grep -qx 'PersistentKeepalive = 25' $CF && grep -qx 'DNS = 1.1.1.1, 1.0.0.1' $CF"
+check "client full tunnel incl. IPv6 (no leak), keepalive, DNS" "grep -qx 'AllowedIPs = 0.0.0.0/0, ::/0' $CF && grep -qx 'PersistentKeepalive = 25' $CF && grep -qx 'DNS = 1.1.1.1, 1.0.0.1' $CF"
 check "server conf: original content untouched (only appended)" "[[ \"\$(head -c $osize $WG_DIR/wg0.conf)\" == \"$orig\" ]]"
 cpub=$(printf '%s\n' "$(grep '^PrivateKey' "$CF" | sed 's/.*= //')" | FAKE="$FAKE" "$T/bin/wg" pubkey)
 check "server peer block has the client's public key and /32" "peerline laptop wg0 | grep -qx 'PublicKey = $cpub' && peerline laptop wg0 | grep -qx 'AllowedIPs = 10.8.0.3/32'"
@@ -336,7 +342,9 @@ before=$(snapshot); : >"$FAKE/log"; run -c laptop -y
 check "same name refused" "[[ $RC -ne 0 ]] && grep -q 'already exists' $T/out"
 check "nothing changed" "[[ \"\$(snapshot)\" == \"$before\" ]] && [[ ! -s $FAKE/log ]]"
 rm "$CF"; run -c laptop -y
-check "name still refused after the client file was deleted (found in wg0.conf)" "[[ $RC -ne 0 ]] && grep -q 'already in' $T/out"
+check "name still refused after the client .conf was deleted (.pub kept)" "[[ $RC -ne 0 ]] && grep -q 'already exists' $T/out"
+rm "${CF%.conf}.pub"; run -c laptop -y
+check "name still refused with both files gone (found in wg0.conf)" "[[ $RC -ne 0 ]] && grep -q 'already in' $T/out"
 run -c phone -y
 check "second client gets .4" "grep -qx 'Address = 10.8.0.4/32' $WG_DIR/clients/wg0/phone.conf"
 : >"$FAKE/peers"; run -c tablet -y
@@ -394,7 +402,7 @@ check "interactive choice 2 -> wg1" "[[ -f $WG_DIR/clients/wg1/phone.conf ]]"
 printf '7\nwg0\n\ny\n' >"$T/in"; run -c tablet
 check "invalid choice re-asked, name accepted" "grep -q 'Not one of' $T/out && [[ -f $WG_DIR/clients/wg0/tablet.conf ]]"
 run -c laptop -n wg5 -y
-check "unknown -n refused and lists choices" "[[ $RC -ne 0 ]] && grep -q 'not a WireGuard server interface' $T/out"
+check "unknown -n refused and lists choices" "[[ $RC -ne 0 ]] && grep -q 'is not one of these' $T/out && grep -q 'wg1 .*10.8.1.1' $T/out"
 check "same client name is allowed on another interface" "run -c laptop -n wg0 -y; [[ \$RC -eq 0 && -f $WG_DIR/clients/wg0/laptop.conf ]]"
 
 echo "== 17 -i client address"
@@ -417,7 +425,9 @@ run -c c -e 'bad host!' -y; check "bad -e refused" "[[ $RC -ne 0 ]]"
 new_scenario; existing_wg wg0 10.8.0.1/24 51820; sed -i 's/192.168.1.10/198.51.100.20/' "$FAKE/addr"
 run -c a -y; check "public IP on the default interface used directly, no lookup" "grep -qx 'Endpoint = 198.51.100.20:51820' $WG_DIR/clients/wg0/a.conf && ! grep -q '^curl' $FAKE/log"
 new_scenario; existing_wg wg0 10.8.0.1/24 51820; : >"$FAKE/public_ip"
-run -c a -y; check "lookup fails: local IP used with a warning" "[[ $RC -eq 0 ]] && grep -qx 'Endpoint = 192.168.1.10:51820' $WG_DIR/clients/wg0/a.conf && grep -q 'private address' $T/out"
+run -c a -y; check "lookup fails under -y: refuses, asks for -e, nothing changed" "[[ $RC -ne 0 ]] && grep -q 'give the endpoint with -e' $T/out && [[ ! -e $WG_DIR/clients/wg0/a.conf ]]"
+printf '\ny\n' >"$T/in"; run -c a
+check "lookup fails interactively: local IP shown with a warning" "[[ $RC -eq 0 ]] && grep -qx 'Endpoint = 192.168.1.10:51820' $WG_DIR/clients/wg0/a.conf && grep -q 'private address' $T/out"
 
 echo "== 19 failure undoes the client"
 new_scenario; existing_wg wg0 10.8.0.1/24 51820; before=$(snapshot)
@@ -449,6 +459,92 @@ run -c '../x' -y;          check "path-like client name refused" "[[ $RC -ne 0 ]
 check "nothing changed by refused options" "[[ \"\$(snapshot)\" == \"$before\" ]]"
 new_scenario; run -y
 check "server setup now points to -c for clients" "grep -q -- '-c CLIENT_NAME -n wg0' $T/out"
+
+# ============================================================ review fixes
+echo "== 22 ufw: language-proof, partly existing rules are never rolled back"
+new_scenario; echo "Status: active" >"$FAKE/ufw_status"; run -y
+check "ufw runs with LC_ALL=C" "grep -qx 'LC_ALL=C' $FAKE/ufw_env && ! grep -qvx 'LC_ALL=C' $FAKE/ufw_env"
+new_scenario; echo "Status: active" >"$FAKE/ufw_status"; FAKE_UFW_MIXED="51820/udp" FAKE_SYSTEMCTL_FAIL=1 run -y
+check "v4 existed, v6 added: warned, and not deleted on rollback" "grep -q 'already existed' $T/out && ! grep -q '^ufw delete allow 51820/udp' $FAKE/log"
+check "the fully new route rule is still rolled back" "grep -q '^ufw route delete allow in on wg0' $FAKE/log"
+
+echo "== 23 lock"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; before=$(snapshot)
+flock "$T/wgsetup.lock" sleep 3 & LP=$!; sleep 0.3
+run -c laptop -y
+check "-c refused while another run holds the lock" "[[ $RC -ne 0 ]] && grep -q 'another run' $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
+run -y
+check "server setup refused too" "[[ $RC -ne 0 ]] && grep -q 'another run' $T/out"
+wait $LP; run -c laptop -y
+check "works once the lock is free" "[[ $RC -eq 0 ]]"
+
+echo "== 24 ip_forward"
+new_scenario; echo 1 >"$FAKE/ipfwd"; echo "net.ipv4.ip_forward=1" >"$T/sysctl.conf"; run -y
+check "a foreign sysctl file is not trusted: own file created" "[[ -f $SYSCTL_DIR/99-wireguard-wg0.conf ]]"
+new_scenario; FAKE_SYSTEMCTL_FAIL=1 run -y
+check "rollback switches runtime forwarding back off" "[[ \$(cat $FAKE/ipfwd) == 0 ]] && grep -q 'restore ip_forward=0' $FAKE/log"
+new_scenario; echo 1 >"$FAKE/ipfwd"; FAKE_SYSTEMCTL_FAIL=1 run -y
+check "rollback leaves forwarding on if it was already on" "[[ \$(cat $FAKE/ipfwd) == 1 ]] && ! grep -q 'restore' $FAKE/log"
+
+echo "== 25 interrupted while writing a key file"
+new_scenario; printf '#!/bin/bash\nkill -TERM $PPID; sleep 2; exit 1\n' >"$T/bin/ln"; chmod +x "$T/bin/ln"
+run -y
+check "killed mid-write: no hidden temp file with a key left" "[[ $RC -ne 0 ]] && [[ -z \$(find $WG_DIR -name '.wgsetup.*') ]]"
+
+echo "== 26 client options: split tunnel, -d none, .pub, warnings, delete now"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820
+run -c a -a 10.8.0.0/24,192.168.50.0/24 -d none -y; CF=$WG_DIR/clients/wg0/a.conf
+check "-a sets split-tunnel AllowedIPs" "grep -qx 'AllowedIPs = 10.8.0.0/24, 192.168.50.0/24' $CF"
+check "-d none: no DNS line" "! grep -q '^DNS' $CF"
+check ".pub file holds the client's public key" "[[ \$(cat $WG_DIR/clients/wg0/a.pub) == \$(peerline a wg0 | grep '^PublicKey' | sed 's/.*= //') ]]"
+run -c b -a 'not a cidr' -y; check "bad -a refused" "[[ $RC -ne 0 ]]"
+run -a 10.0.0.0/8 -y; check "-a without -c refused" "[[ $RC -ne 0 ]]"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; echo "SaveConfig = true" >>"$WG_DIR/wg0.conf"; FAKE_FWD_DROP=1 run -c a -y
+check "SaveConfig = true warned" "grep -q 'SaveConfig = true' $T/out"
+check "old config without FORWARD rules + DROP policy warned" "grep -q 'FORWARD policy is DROP' $T/out"
+new_scenario; run -y; FAKE_FWD_DROP=1 run -c a -y
+check "no FORWARD warning for a config made by this version" "! grep -q 'FORWARD policy is DROP' $T/out"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; printf '\ny\ny\n' >"$T/in"; run -c a
+check "'delete now?' yes removes the client .conf, keeps .pub" "[[ $RC -eq 0 && ! -e $WG_DIR/clients/wg0/a.conf && -e $WG_DIR/clients/wg0/a.pub ]]"
+printf '\ny\n\n' >"$T/in"; run -c b
+check "'delete now?' Enter keeps it" "[[ -e $WG_DIR/clients/wg0/b.conf ]]"
+
+echo "== 27 list clients"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; existing_wg wg1 10.8.1.1/24 51821
+run -c laptop -n wg0 -y; run -c phone -n wg1 -y; run -l
+check "-l exit 0, shows both interfaces" "[[ $RC -eq 0 ]] && grep -q '^wg0 ' $T/out && grep -q '^wg1 ' $T/out"
+check "-l shows names and addresses" "grep -q 'laptop .*10.8.0.3/32' $T/out && grep -q 'phone .*10.8.1.3/32' $T/out"
+check "-l marks untagged peers" "grep -q '(no name) .*10.8.0.2/32' $T/out"
+check "-l shows handshake state" "grep -q 'laptop.*last handshake 0 min ago' $T/out && grep -q 'phone.*never connected' $T/out"
+check "-l changes nothing" "[[ ! -e $WG_DIR/backups ]]"
+
+echo "== 28 remove clients"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820
+run -c laptop -y; run -c phone -y; run -c tablet -y
+cp "$WG_DIR/wg0.conf" "$T/before.conf"; lpub=$(cat "$WG_DIR/clients/wg0/phone.pub")
+: >"$FAKE/log"; run -r phone -y
+check "-r exit 0" "[[ $RC -eq 0 ]]"
+n=$(grep -n '^# Client: phone ' "$T/before.conf" | cut -d: -f1)
+check "exactly phone's 6 lines removed (blank, name, [Peer], 3 keys), nothing else" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+4)) 'NR<a || NR>b' $T/before.conf) $WG_DIR/wg0.conf"
+check "the other peers keep their keys and IPs" "peerline laptop wg0 | grep -q '10.8.0.3/32' && peerline tablet wg0 | grep -q '10.8.0.5/32' && grep -qx 'AllowedIPs = 10.8.0.2/32' $WG_DIR/wg0.conf"
+check "backup is the exact old config" "cmp -s $T/before.conf \$(ls $WG_DIR/backups/wg0.conf.* | head -1)"
+check "removed from the running interface" "grep -q '^wg set wg0 peer $lpub remove' $FAKE/log && ! grep -q '$lpub' $FAKE/peers"
+check "client files moved to backups, not deleted" "[[ ! -e $WG_DIR/clients/wg0/phone.conf ]] && ls $WG_DIR/backups/ | grep -q 'wg0.phone.conf.' && ls $WG_DIR/backups/ | grep -q 'wg0.phone.pub.'"
+check "name can be reused afterwards" "run -c phone -y; [[ \$RC -eq 0 ]]"
+before=$(snapshot); run -r nobody -y
+check "unknown name refused, nothing changed" "[[ $RC -ne 0 ]] && grep -q 'no client named nobody' $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
+printf 'n\n' >"$T/in"; run -r laptop
+check "answering n keeps the client" "[[ $RC -eq 0 ]] && grep -q Cancelled $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
+sed -i '/^# Client: /d' "$WG_DIR/wg0.conf"; run -r tablet -y
+check "found by its .pub when the name comment is gone (SaveConfig)" "[[ $RC -eq 0 ]] && ! grep -q \"\$(cat $WG_DIR/backups/wg0.tablet.pub.* | head -1)\" $WG_DIR/wg0.conf"
+cp "$WG_DIR/wg0.conf" "$T/b2.conf"; FAKE_WG_REMOVE_FAIL=1 run -r laptop -y
+check "live removal fails: config restored exactly" "[[ $RC -ne 0 ]] && cmp -s $T/b2.conf $WG_DIR/wg0.conf"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; existing_wg wg1 10.8.1.1/24 51821
+run -c x -n wg0 -y; run -c x -n wg1 -y; run -c y -n wg1 -y
+run -r x -y; check "same name on two interfaces: -y needs -n" "[[ $RC -ne 0 ]] && grep -q -- '-n' $T/out"
+run -r y -y; check "only on wg1: found without -n" "[[ $RC -eq 0 ]] && ! grep -q '^# Client: y ' $WG_DIR/wg1.conf"
+run -r x -n wg1 -y; check "-n picks the interface" "[[ $RC -eq 0 ]] && grep -q '^# Client: x ' $WG_DIR/wg0.conf && ! grep -q '^# Client: x ' $WG_DIR/wg1.conf"
+run -l -c z; check "-l with -c refused" "[[ $RC -ne 0 ]]"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
