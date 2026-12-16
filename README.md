@@ -21,13 +21,20 @@ sudo bash wg-server-setup.sh -c laptop
 
 Then scan the QR code with the WireGuard phone app, or copy the printed config file to the device.
 
+See and remove clients:
+
+```bash
+sudo bash wg-server-setup.sh -l
+sudo bash wg-server-setup.sh -r laptop
+```
+
 ### Verified download
 
 To be sure you run exactly the reviewed version, download it from a fixed commit and check its SHA-256:
 
 ```bash
-curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/1f6d2a16bf58c36bb451b00d4069444e3237bd69/wg-server-setup.sh
-echo "7e8ab448c1fdbda03abf8b3c2c46c652ec6442eb76534c51d0ba6cf1cb27c88c  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
+curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/ba1908e5467122564276aeb9dc89b8262f431fd4/wg-server-setup.sh
+echo "17b4b0f74fa6a8c189f956298c311b1d991a16250d4775f99af31f88bc0f8d21  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
 ## Server setup
@@ -48,8 +55,8 @@ What it does:
 
 - Installs `wireguard` and `iptables` if they are missing.
 - Creates a new key pair for the interface (`/etc/wireguard/wgN.key`, `wgN.pub`) and `wgN.conf`, all mode 600.
-- Turns on IPv4 forwarding persistently (only if it is not already on).
-- Adds NAT for the VPN subnet in the config's `PostUp`/`PostDown`, so it is active only while the interface is up.
+- Turns on IPv4 forwarding and makes it persistent with its own `/etc/sysctl.d/99-wireguard-wgN.conf` (other sysctl files are not trusted, because a later one can switch it off).
+- Adds NAT for the VPN subnet and `FORWARD` accept rules for the interface in the config's `PostUp`/`PostDown`. They are active only while the interface is up, work even when the `FORWARD` policy is `DROP` (common with Docker), are not tied to the name of the outbound interface, and are checked before adding so they never pile up.
 - Enables and starts `wg-quick@wgN`.
 
 Values you give are checked: a port in use, a subnet that overlaps a network on the server or another WireGuard interface, or an existing interface name stops the script before anything changes.
@@ -57,7 +64,7 @@ Values you give are checked: a port in use, a subnet that overlaps a network on 
 ## Adding clients
 
 ```
-sudo bash wg-server-setup.sh -c NAME [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-y]
+sudo bash wg-server-setup.sh -c NAME [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-a CIDRS] [-y]
 ```
 
 | Option | Meaning | Default |
@@ -67,33 +74,59 @@ sudo bash wg-server-setup.sh -c NAME [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PO
 | `-k PUBKEY` | the client's own public key | asked; Enter generates a key pair |
 | `-i IP` | client VPN address | next free address in the interface's subnet |
 | `-e HOST[:PORT]` | endpoint the client connects to | this server's public IPv4 and the interface's port |
-| `-d DNS` | DNS servers for the client | `1.1.1.1, 1.0.0.1` |
+| `-d DNS` | DNS servers for the client, or `none` for no DNS line | `1.1.1.1, 1.0.0.1` |
+| `-a CIDRS` | split tunnel: only these networks go through the VPN, e.g. `10.8.0.0/24` | everything (`0.0.0.0/0, ::/0`) |
 
 What it does:
 
 1. Checks that a WireGuard server exists (otherwise it tells you to set one up first).
 2. Adds a `[Peer]` block (tagged `# Client: NAME`) to `wgN.conf`, and adds the peer to the running interface with `wg set`, so there is no restart and no dropped connections.
-3. Writes the client config to `/etc/wireguard/clients/wgN/NAME.conf` (mode 600). It sends all IPv4 traffic through the VPN and uses a preshared key on both sides.
+3. Writes the client config to `/etc/wireguard/clients/wgN/NAME.conf` (mode 600) and the client's public key to `NAME.pub`. By default all traffic goes through the VPN; IPv6 is included so it is blocked rather than leaking outside the tunnel (the server is IPv4 only). A preshared key is used on both sides.
 
 **Two ways to handle the client's keys:**
 
-- **Generated on the server** (default): the client config contains the private key and a QR code is shown, so the device works right away. Delete the file from the server once the device is set up; the script prints the command.
+- **Generated on the server** (default): the client config contains the private key and a QR code is shown, so the device works right away. Afterwards the script offers to delete the file from the server (default no; with `-y` it prints the command instead).
 - **Your own key** (`-k`, or paste it at the prompt): the server only ever sees the public key. The client config has a `PrivateKey` placeholder for you to fill in on the device, and there is no QR code.
 
 Duplicate client names and keys already used on the server are refused. `qrencode` is installed if needed; if that fails, the client is still added.
 
+If the server's public IP cannot be detected, an interactive run warns you; with `-y` it stops and asks for `-e`.
+
+Linux clients need `resolvconf` or `systemd-resolved` for the `DNS` line; use `-d none` if they have neither.
+
+## Listing and removing clients
+
+```
+sudo bash wg-server-setup.sh -l
+sudo bash wg-server-setup.sh -r NAME [-n IFACE] [-y]
+```
+
+`-l` shows every server interface with its clients: name, VPN address, key, and the last handshake (or "never connected"). Peers added by hand show as "(no name)". It changes nothing.
+
+`-r` removes one client: it finds the interface that has it (asks if several do, or use `-n`), shows a plan, and after you confirm:
+
+- saves a copy of the whole config to `/etc/wireguard/backups/`,
+- removes exactly that client's `[Peer]` block from `wgN.conf`,
+- removes the peer from the running interface (other clients stay connected),
+- moves the client's files to `/etc/wireguard/backups/` instead of deleting them.
+
+If a step fails, the config is restored from the copy.
+
+Configs with `SaveConfig = true` lose the `# Client:` comments when the interface stops. Names still work because they are also kept in `clients/wgN/NAME.pub`; the script warns about it.
+
 ## Safety
 
 - **Plan first:** every run shows exactly what it will do and asks; pressing Enter at that question means no. Questions are read from the terminal, so `curl … | sudo bash` works too. Use `-y` to accept without asking (for example in automation).
-- **Nothing is overwritten:** new files are created with a method that fails if the file exists. Existing interfaces, keys and configs are never modified, except that adding a client appends to the chosen `wgN.conf`.
-- **Undo on failure:** if a step fails, only this run's changes are removed (new files, its own firewall rules, the live peer, the appended config lines).
+- **Nothing is overwritten:** new files are created with a method that fails if the file exists. Existing interfaces, keys and configs are never modified, except that adding a client appends to the chosen `wgN.conf` and removing one takes out its block after saving a backup.
+- **Undo on failure:** if a step fails, only this run's changes are removed (new files, its own firewall rules, the forwarding switch, the live peer, the appended config lines). An interrupted run leaves no temporary file with a key behind.
+- **One run at a time:** a lock stops a second run (for example two client adds picking the same address) before it changes anything.
 - **No terminal, no guess:** without a terminal and without `-y`, it stops and changes nothing.
 
 ## Firewall
 
-- **ufw active:** after the plan, it asks (default yes) to add two rules: `allow PORT/udp` and a route rule that allows forwarding from the VPN to the internet. If you say no, setup still completes and warns you that clients cannot connect until those rules exist. It never enables, resets or changes ufw defaults, and never touches SSH rules.
+- **ufw active:** after the plan, it asks (default yes) to add two rules: `allow PORT/udp` and a route rule that allows forwarding from the VPN to the internet. If you say no, setup still completes and warns you that clients cannot connect until those rules exist. It never enables, resets or changes ufw defaults, and never touches SSH rules. ufw's output is read in English whatever the system language, and a rule that partly existed before (for example the IPv4 half) is never removed on rollback.
 - **firewalld active:** it does not manage firewalld and tells you what to open.
-- **No firewall:** no rules are added. Remember to allow the UDP port in any cloud provider firewall too.
+- **No ufw:** no ufw rules are added. The `FORWARD` and NAT rules in the config still let VPN traffic through. Remember to allow the UDP port in any cloud provider firewall too.
 
 ## Requirements
 
