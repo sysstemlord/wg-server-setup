@@ -129,7 +129,7 @@ USED_NETS=(); USED_SRC=()
 USED_PORTS=" "
 CREATED=()
 STARTED=0; DONE=0; UNIT_ENABLED=0
-UFW_PORT_ADDED=0; UFW_ROUTE_ADDED=0; UFW_NEW=0
+UFW_PORT_ADDED=0; UFW_ROUTE_ADDED=0; UFW_NEW=0; UFW_FAILED=0
 FWD_SET=0; FWD_PREV=""; NEW_TMP=""; RESTORE_FROM=""
 SRV_LIST=(); SRV_ROWS=()
 NAME=""; PORT=""; ADDR=""; SUBNET=""; OUT_IF=""
@@ -247,11 +247,21 @@ ufw_add() {
   out=$(LC_ALL=C ufw "$@" 2>&1) || true
   echo "$out"
   UFW_NEW=0
+  if ! grep -qiE 'rule (added|updated)|skipping' <<<"$out"; then
+    warn "ufw did not confirm this rule (ufw $*). Check 'sudo ufw status' and add it yourself if it is missing."
+    UFW_FAILED=1
+    return 0
+  fi
   if grep -q 'Rule added' <<<"$out" && ! grep -qi 'skipping' <<<"$out"; then UFW_NEW=1; fi
   if grep -q 'Rule added' <<<"$out" && grep -qi 'skipping' <<<"$out"; then
     warn "part of this rule already existed, so this run will not remove it if it fails later"
   fi
   return 0
+}
+
+# ufw_port_allowed PORT: an ALLOW rule for PORT (udp or any protocol) exists
+ufw_port_allowed() {
+  LC_ALL=C ufw status 2>/dev/null | grep -qE "^$1(/udp)?( \(v6\))?[[:space:]]+ALLOW"
 }
 
 # take_lock: only one run at a time (two runs could pick the same address)
@@ -285,8 +295,8 @@ cleanup() {
   if (( rc != 0 && STARTED && ! DONE )) && [[ $MODE == remove ]]; then
     set +e
     if [[ -n $RESTORE_FROM ]]; then
-      echo "Removing the client failed. Putting $WG_DIR/$NAME.conf back from $RESTORE_FROM..." >&2
-      cat -- "$RESTORE_FROM" >"$WG_DIR/$NAME.conf"
+      echo "Removing the client failed. Putting $WG_DIR/$NAME.conf back as it was..." >&2
+      cat -- "$RESTORE_FROM" >"$WG_DIR/$NAME.conf" && rm -f -- "$RESTORE_FROM"
     fi
   elif (( rc != 0 && STARTED && ! DONE )) && [[ $MODE == client ]]; then
     set +e
@@ -508,7 +518,7 @@ remove_client() {
 
   local STAMP BK
   STAMP=$(date '+%Y%m%d-%H%M%S')
-  BK=$(free_path "$WG_DIR/backups/$NAME.conf.$STAMP")
+  BK=$(free_path "$WG_DIR/backups/$NAME.$CNAME.peer.$STAMP")
 
   echo
   echo "Plan (remove a client):"
@@ -516,12 +526,12 @@ remove_client() {
   printf '  %-18s %s\n' "Client" "$CNAME  (key ${KEY:0:10}...)"
   if [[ -n $FIRST ]]; then
     printf '  %-18s %s\n' "Server config" "remove its [Peer] block (lines $FIRST-$LAST) from $CONF"
-    printf '  %-18s %s\n' "Backup" "$BK (the whole config as it is now)"
+    printf '  %-18s %s\n' "Backup" "$BK (just that block: the client's public and preshared key)"
   fi
   if (( INLIVE )); then printf '  %-18s %s\n' "Running $NAME" "remove the peer now (other clients stay connected)"; fi
-  local MOVE=()
-  for f in "$CDIR/$CNAME.conf" "$CDIR/$CNAME.pub"; do [[ -e $f ]] && MOVE+=("$f"); done
-  if (( ${#MOVE[@]} )); then printf '  %-18s %s\n' "Client files" "move ${MOVE[*]##*/} to $WG_DIR/backups/"; fi
+  local DEL=()
+  for f in "$CDIR/$CNAME.conf" "$CDIR/$CNAME.pub"; do [[ -e $f ]] && DEL+=("$f"); done
+  if (( ${#DEL[@]} )); then printf '  %-18s %s\n' "Client files" "delete ${DEL[*]##*/} from $CDIR (a revoked key is useless)"; fi
   echo
   ask "Remove this client? Its device will no longer connect." n || { echo "Cancelled. Nothing was changed."; exit 0; }
 
@@ -529,32 +539,36 @@ remove_client() {
   trap 'exit 130' INT TERM
   STARTED=1
   umask 077
-  [[ -d $WG_DIR/backups ]] || mkdir -m 700 "$WG_DIR/backups"
   C_PUB=$KEY
   if [[ -n $FIRST ]]; then
-    info "Backing up $CONF"
-    new_file "$BK" 600 <"$CONF"
-    CREATED=()                                    # keep the backup even if a later step fails
+    [[ -d $WG_DIR/backups ]] || mkdir -m 700 "$WG_DIR/backups"
+    # a full copy, only until this run is done, to put the config back on failure
+    RESTORE_FROM=$(mktemp "$WG_DIR/.wgsetup.XXXXXX")
+    cat -- "$CONF" >"$RESTORE_FROM"
+    info "Saving the removed block to $BK"
+    awk -v a="$FIRST" -v b="$LAST" 'NR >= a && NR <= b' "$CONF" | new_file "$BK" 600
+    CREATED=()                                    # keep the block backup even if a later step fails
     info "Removing the peer from $CONF"
     NEW_TMP=$(mktemp "$WG_DIR/.wgsetup.XXXXXX")
     awk -v a="$FIRST" -v b="$LAST" 'NR < a || NR > b' "$CONF" >"$NEW_TMP"
     chmod --reference="$CONF" "$NEW_TMP" 2>/dev/null || chmod 600 "$NEW_TMP"
     chown --reference="$CONF" "$NEW_TMP" 2>/dev/null || true
     mv -f -- "$NEW_TMP" "$CONF"; NEW_TMP=""
-    RESTORE_FROM=$BK
   fi
   if (( INLIVE )); then
     info "Removing the peer from the running $NAME"
     wg set "$NAME" peer "$KEY" remove
   fi
   DONE=1
-  for f in ${MOVE[@]+"${MOVE[@]}"}; do
-    mv -n -- "$f" "$(free_path "$WG_DIR/backups/$NAME.$(basename "$f").$STAMP")" || warn "could not move $f"
-  done
+  [[ -n $RESTORE_FROM ]] && rm -f -- "$RESTORE_FROM"
+  for f in ${DEL[@]+"${DEL[@]}"}; do rm -f -- "$f" || warn "could not delete $f"; done
 
   echo
   echo "Done. Client $CNAME removed from $NAME."
-  [[ -n $FIRST ]] && echo "  Backup of the old config: $BK"
+  if [[ -n $FIRST ]]; then
+    echo "  The removed block is in $BK (it holds the client's preshared key)."
+    echo "  To undo: sudo bash -c 'cat $BK >> $CONF && wg syncconf $NAME <(wg-quick strip $NAME)'"
+  fi
   if (( LIVE && ! INLIVE )); then echo "  (it was not in the running $NAME, so nothing changed there)"; fi
   if (( ! LIVE )); then echo "  $NAME is down; the change takes effect when it starts."; fi
 }
@@ -974,8 +988,9 @@ main() {
   printf '  %-20s %s\n' "Outbound interface" "$OUT_IF"
   printf '  %-20s %s\n' "New files" "$WG_DIR/$NAME.conf, $NAME.key, $NAME.pub (new key pair; nothing is overwritten)"
   printf '  %-20s %s\n' "IP forwarding" "$pers_note"
-  printf '  %-20s %s\n' "NAT + forwarding" "MASQUERADE for $SUBNET and FORWARD accept rules for $NAME, in the config's"
-  printf '  %-20s %s\n' "" "PostUp/PostDown (active only while $NAME is up; works even if the FORWARD policy is DROP)"
+  printf '  %-20s %s\n' "NAT + forwarding" "MASQUERADE for $SUBNET, in the config's PostUp/PostDown (only while $NAME is up)."
+  printf '  %-20s %s\n' "" "When ufw is not active, also FORWARD accept rules from $NAME to the default"
+  printf '  %-20s %s\n' "" "interface (works even if the FORWARD policy is DROP). With ufw, ufw decides."
   if (( ${#PKGS[@]} )); then printf '  %-20s %s\n' "Packages" "install ${PKGS[*]}"; fi
   printf '  %-20s %s\n' "Service" "enable and start wg-quick@$NAME"
   if [[ $ufw_state == active ]]; then
@@ -1031,6 +1046,16 @@ main() {
     sysctl -q -w net.ipv4.ip_forward=1
   fi
 
+  # FORWARD rules, decided each time the interface starts: none while ufw is
+  # active (its route rule is in charge then), otherwise only VPN -> the
+  # current default interface, plus the replies. No "#" allowed: wg-quick
+  # treats it as a comment.
+  local FWD_UP FWD_DOWN
+  # shellcheck disable=SC2016
+  FWD_UP='ufw status 2>/dev/null | grep -q "^Status: active" || { o=$(ip -4 route show default | awk '"'"'{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'"'"'); [ -z "$o" ] || { iptables -C FORWARD -i %i -o "$o" -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -o "$o" -j ACCEPT; iptables -C FORWARD -i "$o" -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -i "$o" -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; }; }'
+  # shellcheck disable=SC2016
+  FWD_DOWN='iptables -S FORWARD 2>/dev/null | grep -E -- "^-A FORWARD (-i %i -o [^ ]+ -j ACCEPT|-i [^ ]+ -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT)$" | sed "s/^-A /-D /" | while read -r r; do iptables $r; done; true'
+
   info "Writing $WG_DIR/$NAME.conf"
   new_file "$WG_DIR/$NAME.conf" <<EOF
 # Generated by wg-server-setup.sh. Add clients with: wg-server-setup.sh -c NAME -n $NAME
@@ -1038,18 +1063,20 @@ main() {
 Address = $ADDR
 ListenPort = $PORT
 PrivateKey = $priv
-PostUp = iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -j ACCEPT
-PostUp = iptables -C FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+PostUp = $FWD_UP
 PostUp = iptables -t nat -C POSTROUTING -s $SUBNET ! -d $SUBNET -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s $SUBNET ! -d $SUBNET -j MASQUERADE
-PostDown = iptables -D FORWARD -i %i -j ACCEPT 2>/dev/null || true
-PostDown = iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+PostDown = $FWD_DOWN
 PostDown = iptables -t nat -D POSTROUTING -s $SUBNET ! -d $SUBNET -j MASQUERADE 2>/dev/null || true
 EOF
   priv=""
 
   if (( FW_ADD )); then
     info "Adding ufw rules"
-    ufw_add allow "$PORT/udp" comment "wireguard $NAME"; UFW_PORT_ADDED=$UFW_NEW
+    if ufw_port_allowed "$PORT"; then
+      echo "UDP $PORT is already allowed by an existing ufw rule; leaving that rule as it is."
+    else
+      ufw_add allow "$PORT/udp" comment "wireguard $NAME"; UFW_PORT_ADDED=$UFW_NEW
+    fi
     ufw_add route allow in on "$NAME" out on "$OUT_IF" from "$SUBNET" comment "wireguard $NAME"; UFW_ROUTE_ADDED=$UFW_NEW
   fi
 
@@ -1063,7 +1090,9 @@ EOF
   echo "  Interface:      $NAME  ($ADDR, UDP $PORT)"
   echo "  Server pubkey:  $pub"
   echo "  Config:         $WG_DIR/$NAME.conf"
-  if (( ! FW_ADD )); then
+  if (( UFW_FAILED )); then
+    echo "  Firewall:       ufw reported a problem (see the warning above). Check: sudo ufw status"
+  elif (( ! FW_ADD )); then
     echo "  Firewall:       no rules were added by this script. Open UDP $PORT (and any cloud firewall) yourself."
   else
     echo "  Firewall:       ufw rules added. If this server is behind a cloud firewall, open UDP $PORT there too."

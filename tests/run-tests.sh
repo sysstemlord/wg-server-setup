@@ -54,7 +54,8 @@ EOF
 F=${FAKE:?}
 if [[ $1 == status ]]; then cat "$F/ufw_status"; exit 0; fi
 echo "ufw $*" >>"$F/log"; echo "LC_ALL=${LC_ALL:-}" >>"$F/ufw_env"
-if [[ -n ${FAKE_UFW_MIXED:-} && "$*" == *"$FAKE_UFW_MIXED"* ]]; then printf 'Skipping adding existing rule\nRule added (v6)\n'
+if [[ -n ${FAKE_UFW_ERROR:-} ]]; then echo "ERROR: problem running ufw-init"; exit 1
+elif [[ -n ${FAKE_UFW_MIXED:-} && "$*" == *"$FAKE_UFW_MIXED"* ]]; then printf 'Skipping adding existing rule\nRule added (v6)\n'
 elif [[ -n ${FAKE_UFW_EXISTING:-} && "$*" == *"$FAKE_UFW_EXISTING"* ]]; then echo "Skipping adding existing rule"; else echo "Rule added"; fi
 EOF
   cat >"$T/bin/systemctl" <<'EOF'
@@ -176,7 +177,9 @@ check "default port 51820" "[[ \$(cfg wg0 ListenPort) == 51820 ]]"
 check "default subnet 10.8.0.1/24" "[[ \$(cfg wg0 Address) == 10.8.0.1/24 ]]"
 check "key/pub/conf all mode 600" "[[ \$(stat -c %a $WG_DIR/wg0.conf $WG_DIR/wg0.key $WG_DIR/wg0.pub | sort -u) == 600 ]]"
 check "NAT rule scoped to the subnet, not tied to eth0, no duplicates" "grep -qF 'PostUp = iptables -t nat -C POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j MASQUERADE' $WG_DIR/wg0.conf && ! grep -q eth0 $WG_DIR/wg0.conf"
-check "FORWARD accept rules in PostUp and removed in PostDown" "grep -qF 'PostUp = iptables -C FORWARD -i %i -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -j ACCEPT' $WG_DIR/wg0.conf && grep -q 'PostUp = .*FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' $WG_DIR/wg0.conf && [[ \$(grep -c '^PostDown = iptables .*-D .*|| true\$' $WG_DIR/wg0.conf) == 3 ]]"
+check "FORWARD rules: skipped while ufw is active, limited to the default interface" "grep -q '^PostUp = ufw status 2>/dev/null | grep -q \"^Status: active\" || .*iptables -I FORWARD -i %i -o \"\$o\" -j ACCEPT' $WG_DIR/wg0.conf && ! grep -q 'FORWARD -i %i -j ACCEPT' $WG_DIR/wg0.conf"
+check "PostDown removes this interface's FORWARD rules whatever the default interface was" "grep -q '^PostDown = iptables -S FORWARD .*-i %i -o \[^ \]+ -j ACCEPT' $WG_DIR/wg0.conf && [[ \$(grep -c '^PostDown' $WG_DIR/wg0.conf) == 2 ]]"
+check "no '#' in hooks (wg-quick would cut the line)" "! grep -q '^Post.*#' $WG_DIR/wg0.conf"
 check "ip forwarding file created (644)" "[[ \$(stat -c %a $SYSCTL_DIR/99-wireguard-wg0.conf) == 644 ]]"
 check "service enabled" "grep -q 'systemctl enable --now wg-quick@wg0' $FAKE/log"
 check "no ufw commands (ufw inactive)" "! grep -q '^ufw ' $FAKE/log"
@@ -282,7 +285,7 @@ check "firewalld active: told to manage it themselves" "grep -q 'firewalld is ac
 echo "== 8 argument order does not matter"
 new_scenario; run -y -p 12345 -i 10.9.0.1 -n vpnA; a1=$(cat "$WG_DIR/vpnA.conf" | grep -v PrivateKey)
 new_scenario; run -n vpnA -i 10.9.0.1 -y -p 12345; a2=$(cat "$WG_DIR/vpnA.conf" | grep -v PrivateKey)
-check "same result either order" "[[ \"$a1\" == \"$a2\" ]] && [[ -n \"$a1\" ]]"
+check "same result either order" '[[ "$a1" == "$a2" && -n "$a1" ]]'
 check "explicit values honoured" "[[ \$(cfg vpnA ListenPort) == 12345 && \$(cfg vpnA Address) == 10.9.0.1/24 ]]"
 
 # ---- 9 rollback on failure ---------------------------------------------------
@@ -468,6 +471,11 @@ new_scenario; echo "Status: active" >"$FAKE/ufw_status"; FAKE_UFW_MIXED="51820/u
 check "v4 existed, v6 added: warned, and not deleted on rollback" "grep -q 'already existed' $T/out && ! grep -q '^ufw delete allow 51820/udp' $FAKE/log"
 check "the fully new route rule is still rolled back" "grep -q '^ufw route delete allow in on wg0' $FAKE/log"
 
+new_scenario; printf 'Status: active\n\nTo  Action  From\n51820/udp                  ALLOW       Anywhere\n51820/udp (v6)             ALLOW       Anywhere (v6)\n' >"$FAKE/ufw_status"; run -y
+check "existing ufw port rule left alone (not relabelled)" "! grep -q '^ufw allow 51820/udp' $FAKE/log && grep -q 'already allowed' $T/out && grep -q '^ufw route allow' $FAKE/log"
+new_scenario; echo "Status: active" >"$FAKE/ufw_status"; FAKE_UFW_ERROR=1 run -y
+check "ufw error: warned, setup still completes, summary says so" "[[ $RC -eq 0 ]] && grep -q 'ufw did not confirm' $T/out && grep -q 'ufw reported a problem' $T/out && ! grep -q 'ufw rules added' $T/out"
+
 echo "== 23 lock"
 new_scenario; existing_wg wg0 10.8.0.1/24 51820; before=$(snapshot)
 flock "$T/wgsetup.lock" sleep 3 & LP=$!; sleep 0.3
@@ -527,18 +535,20 @@ check "-r exit 0" "[[ $RC -eq 0 ]]"
 n=$(grep -n '^# Client: phone ' "$T/before.conf" | cut -d: -f1)
 check "exactly phone's 6 lines removed (blank, name, [Peer], 3 keys), nothing else" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+4)) 'NR<a || NR>b' $T/before.conf) $WG_DIR/wg0.conf"
 check "the other peers keep their keys and IPs" "peerline laptop wg0 | grep -q '10.8.0.3/32' && peerline tablet wg0 | grep -q '10.8.0.5/32' && grep -qx 'AllowedIPs = 10.8.0.2/32' $WG_DIR/wg0.conf"
-check "backup is the exact old config" "cmp -s $T/before.conf \$(ls $WG_DIR/backups/wg0.conf.* | head -1)"
+check "backup holds only phone's block (no server key)" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+4)) 'NR>=a && NR<=b' $T/before.conf) \$(ls $WG_DIR/backups/wg0.phone.peer.*) && ! grep -q EXISTINGSECRET $WG_DIR/backups/*"
+check "prints how to undo" "grep -q 'To undo: .*cat .*wg0.phone.peer' $T/out"
 check "removed from the running interface" "grep -q '^wg set wg0 peer $lpub remove' $FAKE/log && ! grep -q '$lpub' $FAKE/peers"
-check "client files moved to backups, not deleted" "[[ ! -e $WG_DIR/clients/wg0/phone.conf ]] && ls $WG_DIR/backups/ | grep -q 'wg0.phone.conf.' && ls $WG_DIR/backups/ | grep -q 'wg0.phone.pub.'"
+check "revoked client's files deleted, nowhere else kept" "[[ ! -e $WG_DIR/clients/wg0/phone.conf && ! -e $WG_DIR/clients/wg0/phone.pub ]] && [[ \$(ls $WG_DIR/backups/) == wg0.phone.peer.* ]]"
+check "no temp copy left behind" "[[ -z \$(find $WG_DIR -name '.wgsetup.*') ]]"
 check "name can be reused afterwards" "run -c phone -y; [[ \$RC -eq 0 ]]"
 before=$(snapshot); run -r nobody -y
 check "unknown name refused, nothing changed" "[[ $RC -ne 0 ]] && grep -q 'no client named nobody' $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
 printf 'n\n' >"$T/in"; run -r laptop
 check "answering n keeps the client" "[[ $RC -eq 0 ]] && grep -q Cancelled $T/out && [[ \"\$(snapshot)\" == \"$before\" ]]"
-sed -i '/^# Client: /d' "$WG_DIR/wg0.conf"; run -r tablet -y
-check "found by its .pub when the name comment is gone (SaveConfig)" "[[ $RC -eq 0 ]] && ! grep -q \"\$(cat $WG_DIR/backups/wg0.tablet.pub.* | head -1)\" $WG_DIR/wg0.conf"
+tpub=$(cat "$WG_DIR/clients/wg0/tablet.pub"); sed -i '/^# Client: /d' "$WG_DIR/wg0.conf"; run -r tablet -y
+check "found by its .pub when the name comment is gone (SaveConfig)" "[[ $RC -eq 0 ]] && ! grep -qF '$tpub' $WG_DIR/wg0.conf"
 cp "$WG_DIR/wg0.conf" "$T/b2.conf"; FAKE_WG_REMOVE_FAIL=1 run -r laptop -y
-check "live removal fails: config restored exactly" "[[ $RC -ne 0 ]] && cmp -s $T/b2.conf $WG_DIR/wg0.conf"
+check "live removal fails: config restored exactly, no temp copy left" "[[ $RC -ne 0 ]] && cmp -s $T/b2.conf $WG_DIR/wg0.conf && [[ -z \$(find $WG_DIR -name '.wgsetup.*') ]]"
 new_scenario; existing_wg wg0 10.8.0.1/24 51820; existing_wg wg1 10.8.1.1/24 51821
 run -c x -n wg0 -y; run -c x -n wg1 -y; run -c y -n wg1 -y
 run -r x -y; check "same name on two interfaces: -y needs -n" "[[ $RC -ne 0 ]] && grep -q -- '-n' $T/out"
