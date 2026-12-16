@@ -102,7 +102,7 @@ Detect `SaveConfig = true` and warn, or check duplicates against the
   `PostUp = wg set %i private-key /etc/wireguard/NAME.key` instead of
   embedding it.
 
-> **Response (partly done):** After showing the QR code, an interactive run now offers to delete the client file (default no; with `-y` it prints the `rm` command). Pasting your own public key stays the alternative. Not changed: the server key is still both in `NAME.key` and inside `NAME.conf`. Both are root-only (600), and moving it to `PostUp = wg set %i private-key ...` breaks `wg-quick strip` / `wg syncconf` and the usual way people read these configs. The README documents the trade-off.
+> **Response (partly done):** After showing the QR code, an interactive run now offers to delete the client file (default no; with `-y` it prints the `rm` command). Pasting your own public key stays the alternative. Not changed: the server key is still both in `NAME.key` and inside `NAME.conf`. Both are root-only (600), and moving it to `PostUp = wg set %i private-key ...` breaks `wg-quick strip` / `wg syncconf` and the usual way people read these configs.
 
 ## 9. Endpoint auto-detection (low)
 
