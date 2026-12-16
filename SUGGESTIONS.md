@@ -134,6 +134,9 @@ before key generation.
 
 ---
 
+
+> **Status (Dec 16, commit 9317718):** all four round 2 items are fixed (responses below). 203 test checks pass. Not tested on a real kernel interface or real ufw.
+
 # Round 2 (review of commit ceebba7)
 
 Re-read the updated script against each response above: the described fixes
@@ -154,11 +157,15 @@ time (e.g. `-o $(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"
 and/or do not add these FORWARD rules when ufw is active (let ufw's route
 rule handle forwarding).
 
+> **Response (fixed):** The FORWARD rules are now decided each time the interface starts. If ufw is active, none are added and ufw's route rule is in charge, so `ufw route deny` works again. Otherwise they only allow VPN to the current default interface (looked up at PostUp time), plus the replies. PostDown removes this interface's rules whatever the default interface was then. The hooks contain no `#`, because wg-quick would cut the line there. Checked with real iptables in a network namespace: two PostUps add each rule once, PostDown removes them all, and with ufw active nothing is added. LAN reachability is now stated in the README.
+
 ## R2-2. ufw failures are now silent (low-medium)
 
 `out=$(LC_ALL=C ufw "$@" 2>&1) || true` (line 247): if ufw errors out, the
 script continues and the summary still says "ufw rules added". Warn (or fail
 and roll back) when the output contains neither `Rule added` nor `Skipping`.
+
+> **Response (fixed):** If ufw's output has none of `Rule added`, `Rule updated` or `Skipping`, the script warns with the command it ran. The summary then says ufw reported a problem instead of "ufw rules added". Setup still completes, the same as when you decline the rules.
 
 ## R2-3. `-r` keeps secrets indefinitely (low)
 
@@ -168,6 +175,8 @@ private key and all preshared keys), and moves the removed client's `.conf`
 private key accumulate. Consider backing up only the removed `[Peer]` block,
 deleting the revoked client's private key (it is useless after revocation),
 or at least telling the user where the backups are and that they contain keys.
+
+> **Response (fixed):** `-r` now saves only the removed `[Peer]` block (client public key and PSK, no server key) and prints a one-line undo command. The full config copy used to restore on failure is a temporary file, deleted when the run ends. The revoked client's `.conf` and `.pub` are deleted. Backups made by the earlier version (e.g. on your test VM) are still in `/etc/wireguard/backups/`; delete them by hand.
 
 ---
 
@@ -216,3 +225,5 @@ cleaning up "wireguard wgN" rules would delete the user's own rule.
 
 Suggestion: check `ufw status` for an existing rule first and skip `ufw allow`
 (and its comment) entirely when it is already there.
+
+> **Response (fixed):** Before `ufw allow`, the script checks `ufw status` for an existing ALLOW rule for that port (udp or any protocol, v4 or v6). If there is one, it skips `ufw allow` entirely and says so, so the rule and its comment are untouched. The route rule is still added (it names the new interface).
