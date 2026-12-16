@@ -241,3 +241,95 @@ The round 2 fix for R2-1 reintroduced three issues fixed in round 1, plus one ne
 - Also: an existing ufw port rule now only counts as "already allowed" if it allows Anywhere.
 
 **Why it happened:** the round 2 tests checked the config text, not what the hooks do, and nothing checked the round 1 guarantees against the new code. New tests run the real PostUp/PostDown commands against a stateful fake iptables. They cover no pile-up, full cleanup, your own rules surviving, ufw active in English and German, no interface name, and the `-r` temp copy. These checks fail on the round 2 script and pass now (214 checks). The same hooks were also run with real iptables in a network namespace.
+
+---
+
+# Round 3 - full VM test of ac2ef2c (the pinned, SHA-verified version)
+
+Fresh VM (snapshot restored), LMDE 7, Docker running (FORWARD policy DROP),
+ufw enabled part way through. Server = the VM; clients = a network namespace
+whose only way to the internet is the tunnel, plus a second LAN in another
+namespace. Three runs plus a reboot:
+
+- Run A (core flows): 86/89. The 3 failures were test-harness issues, not
+  the script: Docker had already set `ip_forward=1`, so "restored to 0" was
+  the wrong expectation; a firewall-rules diff after rollback could not be
+  reproduced (re-run twice, with and without ufw: byte-identical), most
+  likely Docker still adding its own rules right after it started.
+- Run B (what tests/run-tests.sh only checks with fakes, items 1-11 below):
+  69/70, one real bug (R3-1).
+- Reboot: see R3-2.
+
+Verified on the real system, beyond the earlier rounds:
+
+- No terminal and no `-y`: refuses. Enter / EOF at the plan: cancelled,
+  nothing installed. `yes` / `Y` proceed. Firewall question: Enter = yes;
+  `n` completes with the "VPN will not work" warning and no ufw rule.
+- Rollback on a fresh system leaves no files, temp files, enabled unit or
+  firewall changes; with forwarding at 0 beforehand (Docker stopped) it is
+  switched back to 0 and the sysctl file is removed.
+- Tagged hooks: no pile-up over restarts, stop removes only tagged rules,
+  untagged user rules (identical ones too) survive.
+- With ufw active: no FORWARD rules are added and `ufw route deny in on wgN`
+  is honoured; an existing port rule keeps its own comment; an `ALLOW OUT`
+  rule or a rule limited to one source does not count as allowed, and
+  rollback keeps it; a ufw error gives the warning and the summary line.
+- Clients: interactive add + "delete now" yes; `-k` own key; `-a` split
+  tunnel (VPN subnet reachable, no internet via tunnel); `-e hostname` and
+  `hostname:port` connect; endpoint auto-detection finds the real public IP;
+  with the lookup blocked, `-y` refuses and asks for `-e`, interactive warns.
+- Client add when the live `wg set` fails: config byte-identical, no files,
+  live peers unchanged. Client added while the interface is down is loaded
+  when it starts and works.
+- `SaveConfig = true` with the real `wg-quick` rewrite: comments are lost,
+  but `-l` still shows names, duplicate names are still refused, the client
+  works, `-r` removes it and it does not come back after a restart.
+- `-r`: only the peer block is backed up (no server key), client files are
+  deleted, the printed undo command really restores the client, a failed
+  removal restores the config byte-identical.
+- Several interfaces: `-c -y` without `-n` refused; same client name on two
+  interfaces allowed; `-r -y` then needs `-n`; interactive choice works.
+- Existing interfaces: an orphan `wg2.key` makes it pick wg3, next free port,
+  a subnet used by a real route is skipped, wg0/wg1 stay byte-identical;
+  `-i` overlapping the server's LAN is refused.
+- The 9 refusal cases (duplicate name/key, taken/outside IP, bad key, port in
+  use, overlapping subnet, existing interface name, `-k` without `-c`) all
+  refuse and create nothing.
+
+Not tested: the language fix - this VM has no ufw translations installed
+(German and French locales print English), so `LC_ALL=C` was not exercised.
+
+## R3-1. A v6-only ufw rule counts as "already allowed" (medium, real bug)
+
+`ufw_port_allowed` (line 262) matches `^PORT(/udp)?( \(v6\))?\s+ALLOW...`,
+so a line like `51850/udp (v6)   ALLOW   Anywhere (v6)` makes the script skip
+`ufw allow` ("UDP 51850 is already allowed..."). IPv4 is then blocked and
+clients get no handshake at all. Confirmed: no handshake; after adding the
+IPv4 rule by hand, the client handshook immediately. The unit test's fake
+ufw never produces this case.
+
+Fix: require the IPv4 line (no `(v6)`), e.g.
+`grep -qE "^$1(/udp)?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere([[:space:]]|$)"`
+(and make sure `Anywhere (v6)` cannot match).
+
+## R3-2. Enabling ufw after setup silently kills that interface (medium)
+
+Interface set up while ufw was inactive -> no ufw rules for it. After ufw is
+enabled (here: followed by a reboot), that VPN is dead: ufw blocks its UDP
+port (not even a handshake), and the PostUp hook now adds no FORWARD rules
+because ufw is active. An interface set up while ufw was active (wg1) kept
+working. `-c` on the dead interface adds the client without any warning.
+
+Suggestion: in `-c` (and `-l`), when ufw is active, check that the
+interface's port is allowed and a route rule `in on wgN` exists; if not,
+warn and offer to add them (same two rules as at setup).
+
+## R3-3. README understates what clients can reach (low)
+
+README: "clients can reach whatever the server reaches through its default
+interface, including its own LAN on that interface". In the test a client
+also reached a LAN on a separate, non-default interface (192.168.88.2),
+because `FORWARD -i wgN -j ACCEPT` and the MASQUERADE rule are not limited to
+an outbound interface. Either reword the README ("any network the server can
+route to, on any interface") or limit the rules - the README is the cheaper
+fix, since R2-1's main concern (ufw bypass) is already solved.
