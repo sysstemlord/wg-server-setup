@@ -52,7 +52,10 @@ EOF
   cat >"$T/bin/ufw" <<'EOF'
 #!/bin/bash
 F=${FAKE:?}
-if [[ $1 == status ]]; then cat "$F/ufw_status"; exit 0; fi
+if [[ $1 == status ]]; then
+  if [[ -n ${FAKE_UFW_GERMAN:-} && ${LC_ALL:-} != C ]]; then sed 's/^Status: active/Status: aktiv/; s/ALLOW/ERLAUBEN/' "$F/ufw_status"; else cat "$F/ufw_status"; fi
+  exit 0
+fi
 echo "ufw $*" >>"$F/log"; echo "LC_ALL=${LC_ALL:-}" >>"$F/ufw_env"
 if [[ -n ${FAKE_UFW_ERROR:-} ]]; then echo "ERROR: problem running ufw-init"; exit 1
 elif [[ -n ${FAKE_UFW_MIXED:-} && "$*" == *"$FAKE_UFW_MIXED"* ]]; then printf 'Skipping adding existing rule\nRule added (v6)\n'
@@ -619,6 +622,45 @@ check "normal -r: no temp copy left, no server key in backups" "[[ $RC -eq 0 ]] 
 echo "== 31 ufw: a port rule limited to some sources does not count as allowed"
 new_scenario; printf 'Status: active\n\nTo  Action  From\n51820/udp                  ALLOW       203.0.113.0/24\n' >"$FAKE/ufw_status"; run -y
 check "restricted existing rule: the general allow is still added" "grep -q '^ufw allow 51820/udp' $FAKE/log"
+
+# ============================================================ round 3
+echo "== 32 R3-1: which existing ufw rules count as 'already allowed'"
+ufwst() { printf 'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'; printf '%s\n' "$@"; }
+new_scenario; ufwst "51820/udp (v6)             ALLOW       Anywhere (v6)" >"$FAKE/ufw_status"; run -y
+check "IPv6-only rule does not count: IPv4 allow added" "grep -q '^ufw allow 51820/udp' $FAKE/log"
+new_scenario; ufwst "51820/udp                  ALLOW OUT   Anywhere" >"$FAKE/ufw_status"; run -y
+check "ALLOW OUT rule does not count" "grep -q '^ufw allow 51820/udp' $FAKE/log"
+new_scenario; ufwst "51820/udp                  ALLOW       Anywhere                   # mine" >"$FAKE/ufw_status"; run -y
+check "IPv4 rule with a comment counts: left alone" "! grep -q '^ufw allow 51820/udp' $FAKE/log"
+new_scenario; ufwst "51820                      ALLOW IN    Anywhere" >"$FAKE/ufw_status"; run -y
+check "any-protocol 'ALLOW IN' rule counts" "! grep -q '^ufw allow 51820/udp' $FAKE/log"
+
+echo "== 33 R3-2: ufw enabled after the interface was set up"
+new_scenario; run -y; echo "Status: active" >"$FAKE/ufw_status"; : >"$FAKE/log"
+run -c a -y
+check "-c warns that the interface's ufw rules are missing" "grep -q \"wg0's rules are missing\" $T/out"
+check "-y adds the missing port and route rules" "grep -q '^ufw allow 51820/udp comment wireguard wg0' $FAKE/log && grep -q '^ufw route allow in on wg0 out on eth0 from 10.8.0.0/24' $FAKE/log"
+check "client added as well" "[[ $RC -eq 0 && -f $WG_DIR/clients/wg0/a.conf ]]"
+: >"$FAKE/log"; printf '\ny\nn\n' >"$T/in"; run -c b
+check "answer n to the ufw question: client still added, warned, no ufw rule" "[[ $RC -eq 0 && -f $WG_DIR/clients/wg0/b.conf ]] && grep -q 'will not work until' $T/out && ! grep -q '^ufw ' $FAKE/log"
+run -l
+check "-l warns about both missing rules" "grep -q 'does not allow UDP 51820' $T/out && grep -q 'no route rule for wg0' $T/out"
+ufwst "51820/udp                  ALLOW       Anywhere" "Anywhere on eth0            ALLOW FWD   10.8.0.0/24 on wg0" >"$FAKE/ufw_status"; : >"$FAKE/log"
+run -c c -y
+check "rules present: no warning, no ufw commands" "! grep -q 'rules are missing' $T/out && ! grep -q '^ufw ' $FAKE/log"
+run -l
+check "rules present: -l has no warning" "! grep -q WARNING $T/out"
+ufwst "51820/udp                  ALLOW       Anywhere" "Anywhere on eth0            DENY FWD    10.8.0.0/24 on wg0" >"$FAKE/ufw_status"; run -l
+check "a DENY route rule is not mistaken for allow" "grep -q 'no route rule for wg0' $T/out"
+new_scenario; run -y; echo "Status: active" >"$FAKE/ufw_status"; : >"$FAKE/log"; before=$(snapshot)
+FAKE_WG_SET_FAIL=1 run -c a -y
+check "client add fails: no ufw rules added either" "[[ $RC -ne 0 ]] && ! grep -q '^ufw ' $FAKE/log && [[ \"\$(snapshot)\" == \"$before\" ]]"
+
+echo "== 34 #4 behaviour: a translated ufw is still recognised by the script"
+new_scenario; echo "Status: active" >"$FAKE/ufw_status"; FAKE_UFW_GERMAN=1 run -y
+check "German ufw: still seen as active, rules offered and added" "grep -q '^ufw allow 51820/udp' $FAKE/log && grep -q '^ufw route allow' $FAKE/log"
+new_scenario; ufwst "51820/udp                  ALLOW       Anywhere" >"$FAKE/ufw_status"; FAKE_UFW_GERMAN=1 run -y
+check "German ufw: existing rule still recognised (LC_ALL=C)" "! grep -q '^ufw allow 51820/udp' $FAKE/log"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

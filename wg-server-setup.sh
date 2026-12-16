@@ -259,10 +259,19 @@ ufw_add() {
   return 0
 }
 
-# ufw_port_allowed PORT: an ALLOW rule for PORT (udp or any protocol) from anywhere exists
+# ufw_port_allowed PORT: an IPv4 ALLOW (incoming) rule for PORT (udp or any
+# protocol) from Anywhere exists. "(v6)" lines, ALLOW OUT and rules limited
+# to some sources do not count.
 ufw_port_allowed() {
-  LC_ALL=C ufw status 2>/dev/null | grep -qE "^$1(/udp)?( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere"
+  LC_ALL=C ufw status 2>/dev/null | grep -qE "^$1(/udp)?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere([[:space:]]*\$|[[:space:]]+#)"
 }
+
+# ufw_route_allowed IFACE: a ufw route rule allows forwarding in on IFACE
+ufw_route_allowed() {
+  LC_ALL=C ufw status 2>/dev/null | grep -qE "ALLOW FWD[[:space:]].*[[:space:]]on $1([[:space:]]|\$)"
+}
+
+default_if() { ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
 
 # take_lock: only one run at a time (two runs could pick the same address)
 take_lock() {
@@ -454,6 +463,16 @@ list_clients() {
   for i in "${!SRV_LIST[@]}"; do
     n=${SRV_LIST[$i]}; f=$WG_DIR/$n.conf
     echo "${SRV_ROWS[$i]}"
+    if ufw_active; then
+      local lp la
+      lp=$(conf_values "$f" ListenPort | sed -n 1p)
+      la=$(conf_values "$f" Address | grep -E '^[0-9.]+/[0-9]+$' | sed -n 1p || true)
+      ufw_port_allowed "$lp" || echo "    WARNING: ufw is active and does not allow UDP $lp: no client can connect (fix: sudo ufw allow $lp/udp)"
+      if ! ufw_route_allowed "$n"; then
+        cidr_range "$la"
+        echo "    WARNING: ufw is active and has no route rule for $n: clients get no internet (fix: sudo ufw route allow in on $n out on $(default_if) from $(int2ip "$RS")/${la#*/})"
+      fi
+    fi
     live=""; ip link show "$n" >/dev/null 2>&1 && live=$(wg show "$n" latest-handshakes 2>/dev/null || true)
     local any=0
     while read -r first _ key nm ips; do
@@ -706,6 +725,13 @@ add_client() {
   local FWD_WARN=0
   if ! grep -qiE '^[[:space:]]*Post(Up|Down)[[:space:]]*=.*FORWARD' "$CONF" && ! ufw_active \
      && iptables -S FORWARD 2>/dev/null | grep -qx -- '-P FORWARD DROP'; then FWD_WARN=1; fi
+  # ufw enabled after this interface was set up: its rules are missing (R3-2)
+  local MISS_P=0 MISS_R=0 UFW_FIX=0 CSUB
+  CSUB="$(int2ip "$NS")/$SPRE"
+  if ufw_active; then
+    ufw_port_allowed "$SPORT" || MISS_P=1
+    ufw_route_allowed "$NAME" || MISS_R=1
+  fi
 
   local QR=0 QR_NOTE
   if (( GEN )); then
@@ -742,11 +768,20 @@ add_client() {
   printf '  %-18s %s\n' "New files" "$CFILE (mode 600) and $CNAME.pub"
   (( GEN )) && printf '  %-18s %s\n' "QR code" "$QR_NOTE"
   if (( SAVECFG )); then warn "$CONF has SaveConfig = true: wg-quick rewrites it when $NAME stops and drops the '# Client:' name comments. Names stay tracked in $CDIR."; fi
+  if (( MISS_P || MISS_R )); then
+    warn "ufw is active but $NAME's rules are missing, so this VPN does not work (no handshake, or no internet):"
+    (( MISS_P )) && echo "  ufw allow $SPORT/udp" >&2
+    (( MISS_R )) && echo "  ufw route allow in on $NAME out on $(default_if) from $CSUB" >&2
+  fi
   if (( FWD_WARN )); then warn "the FORWARD policy is DROP and $CONF has no FORWARD rules: clients may connect but get no internet. Servers set up by the current script version include these rules."; fi
   [[ $ENDPOINT_NOTE == LOCAL* ]] && warn "the endpoint $EHOST is a private address. If clients connect over the internet, re-run with -e YOUR_PUBLIC_IP_OR_HOSTNAME."
   echo
 
   ask "Add this client?" n || { echo "Cancelled. Nothing was changed."; exit 0; }
+  if (( MISS_P || MISS_R )); then
+    if ask "Also add the missing ufw rules?" y; then UFW_FIX=1
+    else warn "Not adding them. $NAME will not work until they exist."; fi
+  fi
 
   # ---- apply (from here on, failures undo what this run did)
   trap cleanup EXIT
@@ -804,6 +839,16 @@ EOF
   fi
   DONE=1
   PSK=""
+  if (( UFW_FIX )); then                       # after the client is in: a ufw problem only warns
+    info "Adding the missing ufw rules"
+    (( MISS_P )) && ufw_add allow "$SPORT/udp" comment "wireguard $NAME"
+    if (( MISS_R )); then
+      local oif
+      oif=$(default_if)
+      if [[ -n $oif ]]; then ufw_add route allow in on "$NAME" out on "$oif" from "$CSUB" comment "wireguard $NAME"
+      else warn "no default interface found; add the route rule yourself"; fi
+    fi
+  fi
 
   echo
   echo "Done. Client $CNAME added to $NAME as $CIP."
