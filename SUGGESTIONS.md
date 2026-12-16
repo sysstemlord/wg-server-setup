@@ -7,6 +7,8 @@ Overall: solid and defensive (plan-then-confirm, never-overwrite via
 hard-link, scoped rollback, overlap/port detection, strict key validation).
 The issues below are ordered by likely real-world impact.
 
+> **Status (Dec 16, commit ba1908e):** each item has a response below. 10 of 11 are fully fixed and #8 is partly done. 197 test checks pass. Not tested on a real kernel interface or a real ufw.
+
 ## 1. No FORWARD rule when ufw is not active (high)
 
 Only a NAT `MASQUERADE` rule is added (PostUp/PostDown, ~line 769). If the
@@ -23,12 +25,16 @@ Suggestion: add to PostUp/PostDown, e.g.
 or at least detect `iptables -S FORWARD | grep -q '^-P FORWARD DROP'` and warn
 in the plan.
 
+> **Response (fixed in ba1908e):** New servers get `FORWARD` accept rules for the interface (in, and RELATED,ESTABLISHED out) in PostUp/PostDown, so a `DROP` policy no longer blocks clients, with or without ufw. Existing configs are never rewritten, so `-c` now warns when a config has no FORWARD rules, ufw is off and the policy is `DROP`. Checked with real iptables in a network namespace.
+
 ## 2. IPv6 leak on clients (high)
 
 Client config uses `AllowedIPs = 0.0.0.0/0` (line 522). On a client network
 with IPv6, all IPv6 traffic bypasses the tunnel. Use
 `AllowedIPs = 0.0.0.0/0, ::/0` so IPv6 is captured (and effectively
 blackholed, since the server is IPv4-only) instead of leaking.
+
+> **Response (fixed):** Client `AllowedIPs` defaults to `0.0.0.0/0, ::/0`, so IPv6 is captured and dropped instead of leaking. `-a CIDRS` gives a split tunnel when that is wanted.
 
 ## 3. ip_forward persistence check is too loose; runtime change not rolled back (medium)
 
@@ -41,6 +47,8 @@ On rollback the sysctl file is removed but `sysctl -w net.ipv4.ip_forward=1`
 (line 759) is not reverted. Record the previous runtime value and restore it
 in `cleanup`.
 
+> **Response (fixed):** Took the simple route: forwarding only counts as persistent if one of the script's own `99-wireguard-*.conf` files sets it. Otherwise the script creates its own file. On rollback, the previous runtime value is put back (only if it was off before).
+
 ## 4. ufw "already exists" detection depends on English output (medium)
 
 Lines 777-780 check for the string `Skipping`. With a translated ufw, a
@@ -52,6 +60,8 @@ the output contains both `Skipping` and `Rule added (v6)`, so the new rule is
 not tracked and not rolled back. Better: check `ufw status` / `ufw show added`
 before adding, per rule.
 
+> **Response (fixed):** ufw now runs with `LC_ALL=C`. A rule only counts as added by this run when ufw reports added and nothing skipped. If only part existed (for example v4 skipped and v6 added), the script warns and never removes it on rollback. It does not delete half a rule, because `ufw delete` would remove both halves.
+
 ## 5. Outbound interface hard-coded into PostUp/PostDown (low-medium)
 
 `-o $OUT_IF` (lines 769-770) breaks NAT silently if the default interface
@@ -60,6 +70,8 @@ name changes (netplan change, cloud image migration). Consider omitting `-o`
 PostUp time. Also consider `iptables -C ... ||` before `-A` so rules do not
 accumulate when PostDown never ran.
 
+> **Response (fixed):** NAT is now `-s SUBNET ! -d SUBNET -j MASQUERADE`, with no `-o`. Every PostUp rule is guarded with `iptables -C ... ||`, so rules never pile up, and PostDown ends in `|| true`, so `wg-quick down` never fails on a missing rule. Checked with real iptables: two PostUps add each rule once, and PostDown removes them.
+
 ## 6. No locking (medium)
 
 Two concurrent runs (especially two `-c` client adds) can pick the same
@@ -67,12 +79,16 @@ client IP. Worse, the client rollback truncates the server config back to its
 old size (line 252), which would cut off a peer appended by the other run.
 Take an exclusive lock, e.g. `exec 9>"$WG_DIR/.wg-server-setup.lock"; flock -n 9 || die ...`.
 
+> **Response (fixed):** Setup, `-c` and `-r` take an exclusive `flock` on `/run/wg-server-setup.lock` and stop before changing anything if another run holds it. If `flock` is missing, the script warns and continues. `-l` is read-only and takes no lock.
+
 ## 7. Configs with `SaveConfig = true` (low)
 
 `wg-quick down` rewrites the file from runtime state and drops the
 `# Client: NAME` comments that the duplicate-name check (line 367) relies on.
 Detect `SaveConfig = true` and warn, or check duplicates against the
 `clients/` directory and peer keys only.
+
+> **Response (fixed):** Each client now also gets `clients/IFACE/NAME.pub`. Duplicate checks, `-l` and `-r` use it when the `# Client:` comment is gone, so names survive `SaveConfig = true`. `-c` also warns when the config has `SaveConfig = true`.
 
 ## 8. Key handling trade-offs (low, document or improve)
 
@@ -86,12 +102,16 @@ Detect `SaveConfig = true` and warn, or check duplicates against the
   `PostUp = wg set %i private-key /etc/wireguard/NAME.key` instead of
   embedding it.
 
+> **Response (partly done):** After showing the QR code, an interactive run now offers to delete the client file (default no; with `-y` it prints the `rm` command). Pasting your own public key stays the alternative. Not changed: the server key is still both in `NAME.key` and inside `NAME.conf`. Both are root-only (600), and moving it to `PostUp = wg set %i private-key ...` breaks `wg-quick strip` / `wg syncconf` and the usual way people read these configs. The README documents the trade-off.
+
 ## 9. Endpoint auto-detection (low)
 
 `detect_endpoint` (line 291) queries third-party IP services. If they fail it
 falls back to a private address with only a warning, even under `-y`, and
 writes an unusable client config. Under `-y`, consider failing instead and
 requiring `-e`.
+
+> **Response (fixed):** With `-y`, if only a private address is found, the script stops and asks for `-e` before changing anything. An interactive run still shows that address with a warning in the plan, so you can cancel.
 
 ## 10. Interrupted `new_file` can leave a private key in a temp file (low)
 
@@ -100,6 +120,8 @@ If the script is killed between `mktemp` and `rm` (lines 233-240), a hidden
 the temp path globally and remove it in an EXIT trap that is installed
 before key generation.
 
+> **Response (fixed):** The temp path is kept in a global and removed by the EXIT trap, which runs on errors, Ctrl+C and TERM. A test kills the script between writing the temp file and linking it into place, and finds nothing left. A `kill -9` still can't be cleaned up; the file would be mode 600 inside `/etc/wireguard`.
+
 ## 11. Missing features / usability
 
 - No way to list, remove or revoke clients.
@@ -107,3 +129,5 @@ before key generation.
 - The client `DNS =` line makes `wg-quick` fail on Linux clients without
   `resolvconf`/`resolvectl`; mention it in the output or make `-d none`
   possible.
+
+> **Response (fixed):** `-l` lists every interface's clients (name, address, key, last handshake or "never connected"). `-r NAME [-n IFACE]` removes one: it backs up the config to `/etc/wireguard/backups/`, removes exactly that `[Peer]` block and the live peer, and moves the client files to `backups/` instead of deleting them. A failure restores the config. `-a CIDRS` gives a split tunnel, `-d none` omits the DNS line, and the output now mentions the `resolvconf` requirement for Linux clients.
