@@ -131,3 +131,40 @@ before key generation.
   possible.
 
 > **Response (fixed):** `-l` lists every interface's clients (name, address, key, last handshake or "never connected"). `-r NAME [-n IFACE]` removes one: it backs up the config to `/etc/wireguard/backups/`, removes exactly that `[Peer]` block and the live peer, and moves the client files to `backups/` instead of deleting them. A failure restores the config. `-a CIDRS` gives a split tunnel, `-d none` omits the DNS line, and the output now mentions the `resolvconf` requirement for Linux clients.
+
+---
+
+# Round 2 (review of commit ceebba7)
+
+Re-read the updated script against each response above: the described fixes
+are present in the code. Three new issues came from the fixes:
+
+## R2-1. FORWARD accept rule is too broad (medium)
+
+`PostUp = iptables -I FORWARD -i %i -j ACCEPT` (line 1041) is inserted at the
+top of the FORWARD chain, before ufw's and Docker's chains. Consequences:
+
+- With ufw active, the `ufw route allow ...` rule becomes moot and any ufw
+  restriction on VPN traffic is bypassed.
+- VPN clients can reach the server's LAN, other WireGuard subnets and Docker
+  container IPs directly, bypassing Docker's own isolation rules.
+
+Suggestion: restrict the rule to the outbound interface, resolved at PostUp
+time (e.g. `-o $(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}')`),
+and/or do not add these FORWARD rules when ufw is active (let ufw's route
+rule handle forwarding).
+
+## R2-2. ufw failures are now silent (low-medium)
+
+`out=$(LC_ALL=C ufw "$@" 2>&1) || true` (line 247): if ufw errors out, the
+script continues and the summary still says "ufw rules added". Warn (or fail
+and roll back) when the output contains neither `Rule added` nor `Skipping`.
+
+## R2-3. `-r` keeps secrets indefinitely (low)
+
+Every removal stores a full copy of the server config in `backups/` (server
+private key and all preshared keys), and moves the removed client's `.conf`
+(client private key) there too. Nothing prunes them, so copies of the server
+private key accumulate. Consider backing up only the removed `[Peer]` block,
+deleting the revoked client's private key (it is useless after revocation),
+or at least telling the user where the backups are and that they contain keys.
