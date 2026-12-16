@@ -33,8 +33,8 @@ sudo bash wg-server-setup.sh -r laptop
 To be sure you run exactly the reviewed version, download it from a fixed commit and check its SHA-256:
 
 ```bash
-curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/9d0cdddd4b0c9a4f25dcd78e6aea8d43a56f3616/wg-server-setup.sh
-echo "fadd2ddfe1d203147b671624d4d4cd3658f8d59293b032019659f052fb1f4939  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
+curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/2b04404d7b711388ff546432ca6da01de669c054/wg-server-setup.sh
+echo "c3334f7e75e2ed6d7db9dc5ef094cbbc1498e2e2f9c0f7beb0fbf9eb01c8fd82  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
 ## Server setup
@@ -139,7 +139,7 @@ Ubuntu or Debian with `apt`, `iproute2`, run as root. IPv4 only.
 ## Tests
 
 ```bash
-sudo bash tests/run-tests.sh
+bash tests/run-tests.sh
 ```
 
-The tests run the script against simulated servers (fake `ip`, `ss`, `ufw`, `systemctl`, `sysctl` and `wg`) in temporary folders. They do not touch the real network, firewall or WireGuard, so they are safe to run anywhere. Run them as root, because the script refuses to start otherwise.
+The tests run the script against simulated servers (fake `ip`, `ss`, `ufw`, `systemctl`, `sysctl` and `wg`) in temporary folders. They do not touch the real network, firewall or WireGuard, so they are safe to run anywhere. They run as a normal user: in test mode the script skips its root check (outside test mode it still refuses to run without root).

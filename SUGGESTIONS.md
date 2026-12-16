@@ -407,3 +407,5 @@ for partly existing rules. README updated to mention the comment change.
 As root, everything passes. README now says to run them with `sudo`. If you
 prefer tests without root, skip the `EUID` check when `WG_SETUP_TEST` is set
 (the tests never touch the real system anyway).
+
+> **Response (fixed in 2b04404):** The script now skips its root check only when `WG_SETUP_TEST` is set. Outside test mode it still refuses to run without root, and a new check (section 35) confirms that: it runs the script as a normal user without test mode and expects "run as root". The README says `bash tests/run-tests.sh` again, with no sudo. Full suite: 231/231 as root and 231/231 as a normal user.
