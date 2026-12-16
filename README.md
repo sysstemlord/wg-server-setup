@@ -33,8 +33,8 @@ sudo bash wg-server-setup.sh -r laptop
 To be sure you run exactly the reviewed version, download it from a fixed commit and check its SHA-256:
 
 ```bash
-curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/562f1cc7613b660bb7bae61aaf32d66433695c3b/wg-server-setup.sh
-echo "e9309fa48e8ec4b0f7921e3bfa58595f1ea0ee0180bc537de51843d745496bf7  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
+curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/9d0cdddd4b0c9a4f25dcd78e6aea8d43a56f3616/wg-server-setup.sh
+echo "fadd2ddfe1d203147b671624d4d4cd3658f8d59293b032019659f052fb1f4939  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
 ## Server setup
@@ -125,7 +125,7 @@ Configs with `SaveConfig = true` lose the `# Client:` comments when the interfac
 
 ## Firewall
 
-- **ufw active:** after the plan, it asks (default yes) to add two rules: `allow PORT/udp` and a route rule that allows forwarding from the VPN to the internet. If you say no, setup still completes and warns you that clients cannot connect until those rules exist. It never enables, resets or changes ufw defaults, and never touches SSH rules. ufw's output is read in English whatever the system language, a port that an existing rule already allows is left as it is (its comment is not changed), a rule that partly existed before is never removed on rollback, and if ufw reports an error the script warns and says so in the summary.
+- **ufw active:** after the plan, it asks (default yes) to add two rules: `allow PORT/udp` and a route rule that allows forwarding from the VPN to the internet. If you say no, setup still completes and warns you that clients cannot connect until those rules exist. It never enables, resets or changes ufw defaults, and never touches SSH rules. ufw's output is read in English whatever the system language, a port that an existing rule already allows is left as it is (its comment is not changed), a rule that partly existed before (for example only its IPv6 half) is completed but never removed on rollback (ufw may replace the existing half's comment with `wireguard wgN`; the script warns when it does), and if ufw reports an error the script warns and says so in the summary.
 - **ufw enabled later:** if ufw is turned on after an interface was set up, that interface's rules are missing and the VPN stops working. `-l` warns about it, and `-c` warns and offers to add the missing rules.
 - **firewalld active:** it does not manage firewalld and tells you what to open.
 - **No ufw:** no ufw rules are added. The `FORWARD` and NAT rules in the config still let VPN traffic through. Remember to allow the UDP port in any cloud provider firewall too.
@@ -139,7 +139,7 @@ Ubuntu or Debian with `apt`, `iproute2`, run as root. IPv4 only.
 ## Tests
 
 ```bash
-bash tests/run-tests.sh
+sudo bash tests/run-tests.sh
 ```
 
-The tests run the script against simulated servers (fake `ip`, `ss`, `ufw`, `systemctl`, `sysctl` and `wg`) in temporary folders. They do not touch the real network, firewall or WireGuard, so they are safe to run anywhere, and need no root.
+The tests run the script against simulated servers (fake `ip`, `ss`, `ufw`, `systemctl`, `sysctl` and `wg`) in temporary folders. They do not touch the real network, firewall or WireGuard, so they are safe to run anywhere. Run them as root, because the script refuses to start otherwise.
