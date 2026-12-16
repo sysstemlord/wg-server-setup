@@ -92,7 +92,8 @@ case "$1" in
     fi ;;
   set)
     echo "wg $*" >>"$F/log"
-    if [[ " $* " == *" remove "* ]]; then [[ -n ${FAKE_WG_REMOVE_FAIL:-} ]] && exit 1; awk -v k="$4" '$2 != k' "$F/peers" >"$F/peers.n"; mv "$F/peers.n" "$F/peers"; exit 0; fi
+    if [[ " $* " == *" remove "* ]]; then [[ -n ${FAKE_WG_REMOVE_FAIL:-} ]] && exit 1
+      [[ -n ${FAKE_WG_REMOVE_KILL:-} ]] && { kill -TERM $PPID; sleep 2; exit 1; }; awk -v k="$4" '$2 != k' "$F/peers" >"$F/peers.n"; mv "$F/peers.n" "$F/peers"; exit 0; fi
     [[ -n ${FAKE_WG_SET_FAIL:-} ]] && { echo "fake wg set failure" >&2; exit 1; }
     psk=""; ips=""; a=("$@")
     for ((j=0; j<${#a[@]}; j++)); do
@@ -176,9 +177,7 @@ check "picked wg0" "[[ -f $WG_DIR/wg0.conf ]]"
 check "default port 51820" "[[ \$(cfg wg0 ListenPort) == 51820 ]]"
 check "default subnet 10.8.0.1/24" "[[ \$(cfg wg0 Address) == 10.8.0.1/24 ]]"
 check "key/pub/conf all mode 600" "[[ \$(stat -c %a $WG_DIR/wg0.conf $WG_DIR/wg0.key $WG_DIR/wg0.pub | sort -u) == 600 ]]"
-check "NAT rule scoped to the subnet, not tied to eth0, no duplicates" "grep -qF 'PostUp = iptables -t nat -C POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j MASQUERADE' $WG_DIR/wg0.conf && ! grep -q eth0 $WG_DIR/wg0.conf"
-check "FORWARD rules: skipped while ufw is active, limited to the default interface" "grep -q '^PostUp = ufw status 2>/dev/null | grep -q \"^Status: active\" || .*iptables -I FORWARD -i %i -o \"\$o\" -j ACCEPT' $WG_DIR/wg0.conf && ! grep -q 'FORWARD -i %i -j ACCEPT' $WG_DIR/wg0.conf"
-check "PostDown removes this interface's FORWARD rules whatever the default interface was" "grep -q '^PostDown = iptables -S FORWARD .*-i %i -o \[^ \]+ -j ACCEPT' $WG_DIR/wg0.conf && [[ \$(grep -c '^PostDown' $WG_DIR/wg0.conf) == 2 ]]"
+check "NAT rule scoped to the subnet, tagged, not tied to eth0" "grep -q '^PostUp = iptables -t nat -C POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -m comment --comment wg-server-setup-%i -j MASQUERADE' $WG_DIR/wg0.conf && ! grep -q eth0 $WG_DIR/wg0.conf"
 check "no '#' in hooks (wg-quick would cut the line)" "! grep -q '^Post.*#' $WG_DIR/wg0.conf"
 check "ip forwarding file created (644)" "[[ \$(stat -c %a $SYSCTL_DIR/99-wireguard-wg0.conf) == 644 ]]"
 check "service enabled" "grep -q 'systemctl enable --now wg-quick@wg0' $FAKE/log"
@@ -555,6 +554,71 @@ run -r x -y; check "same name on two interfaces: -y needs -n" "[[ $RC -ne 0 ]] &
 run -r y -y; check "only on wg1: found without -n" "[[ $RC -eq 0 ]] && ! grep -q '^# Client: y ' $WG_DIR/wg1.conf"
 run -r x -n wg1 -y; check "-n picks the interface" "[[ $RC -eq 0 ]] && grep -q '^# Client: x ' $WG_DIR/wg0.conf && ! grep -q '^# Client: x ' $WG_DIR/wg1.conf"
 run -l -c z; check "-l with -c refused" "[[ $RC -ne 0 ]]"
+
+# ============================================================ regression guards
+# These run the real PostUp/PostDown commands from a generated config against
+# a stateful fake iptables, so the firewall behaviour itself is tested.
+hook_env() {
+  mkdir -p "$T/hookbin"; : >"$FAKE/ipt"
+  cat >"$T/hookbin/iptables" <<'EOF'
+#!/bin/bash
+S=${FAKE:?}/ipt; t=filter
+[[ $1 == -t ]] && { t=$2; shift 2; }
+op=$1; c=$2; shift 2; r="$t $c $*"
+case $op in
+  -C) grep -qxF -- "$r" "$S" ;;
+  -A|-I) echo "$r" >>"$S" ;;
+  -D) n=$(grep -nxF -- "$r" "$S" | head -1 | cut -d: -f1); [[ -n $n ]] || exit 1; sed -i "${n}d" "$S" ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat >"$T/hookbin/ufw" <<'EOF'
+#!/bin/bash
+[[ -n ${HOOK_UFW_ACTIVE:-} ]] || { echo "Status: inactive"; exit 0; }
+if [[ -n ${HOOK_UFW_GERMAN:-} && ${LC_ALL:-} != C ]]; then echo "Status: aktiv"; else echo "Status: active"; fi
+EOF
+  printf '#!/bin/bash\necho "default via 192.168.1.1 dev eth0 proto dhcp"\n' >"$T/hookbin/ip"
+  chmod +x "$T/hookbin/"*
+}
+hooks() { # hooks Up|Down IFACE
+  local h
+  grep "^Post$1 = " "$WG_DIR/$2.conf" | sed "s/^Post$1 = //; s/%i/$2/g" | while IFS= read -r h; do
+    PATH="$T/hookbin:$T/sys" FAKE="$FAKE" bash -c "$h" || echo "HOOK FAILED: $h" >>"$FAKE/hookerr"
+  done
+}
+nrules() { grep -c -- "$1" "$FAKE/ipt"; }
+
+echo "== 29 firewall hooks (real commands, stateful fake iptables)"
+new_scenario; run -y; hook_env
+hooks Up wg0; hooks Up wg0
+check "no '#' and no hard-coded or looked-up outbound interface (#5)" "! grep -q '^Post.*#' $WG_DIR/wg0.conf && ! grep -Eq '^Post.*(eth0|route show default| -o \\\"?\\\$)' $WG_DIR/wg0.conf"
+check "two PostUps: each rule exactly once (#5 no pile-up)" "[[ \$(nrules '^filter FORWARD -i wg0 ') == 1 && \$(nrules '^filter FORWARD -o wg0 ') == 1 && \$(nrules '^nat POSTROUTING') == 1 ]] && [[ ! -s $FAKE/hookerr ]]"
+check "FORWARD rules are not tied to an outbound interface (#5)" "grep -qxF 'filter FORWARD -i wg0 -m comment --comment wg-server-setup-wg0 -j ACCEPT' $FAKE/ipt"
+hooks Down wg0
+check "PostDown removes everything it added" "[[ ! -s $FAKE/ipt ]] && [[ ! -s $FAKE/hookerr ]]"
+hooks Down wg0
+check "PostDown twice does not fail" "[[ ! -s $FAKE/hookerr ]]"
+printf '%s\n' "filter FORWARD -i wg0 -j ACCEPT" "filter FORWARD -i wg0 -o eth1 -j ACCEPT" "nat POSTROUTING -s 10.8.0.0/24 ! -d 10.8.0.0/24 -j MASQUERADE" >"$FAKE/ipt"
+cp "$FAKE/ipt" "$T/user_rules"; hooks Up wg0; hooks Down wg0
+check "rules someone else added (even identical but untagged) survive up/down" "cmp -s $T/user_rules $FAKE/ipt"
+: >"$FAKE/ipt"; HOOK_UFW_ACTIVE=1 hooks Up wg0
+check "ufw active: no FORWARD rules, NAT still added (R2-1)" "[[ \$(nrules '^filter FORWARD') == 0 && \$(nrules '^nat POSTROUTING') == 1 ]]"
+: >"$FAKE/ipt"; HOOK_UFW_ACTIVE=1 HOOK_UFW_GERMAN=1 hooks Up wg0
+check "ufw active with a translated ufw: still detected (#4 language)" "[[ \$(nrules '^filter FORWARD') == 0 ]]"
+HOOK_UFW_ACTIVE=1 hooks Down wg0
+check "PostDown with ufw active cleans up too" "[[ ! -s $FAKE/ipt ]]"
+check "script's own ufw check is language-proof too (#4)" "grep -q '^ufw_active() .*LC_ALL=C ufw status' $SCRIPT"
+
+echo "== 30 -r never leaves a copy of the server key behind (#10)"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820; run -c a -y; cp "$WG_DIR/wg0.conf" "$T/b.conf"
+FAKE_WG_REMOVE_KILL=1 run -r a -y
+check "killed during -r: config restored exactly, no temp copy left" "[[ $RC -ne 0 ]] && cmp -s $T/b.conf $WG_DIR/wg0.conf && [[ -z \$(find $WG_DIR -name '.wgsetup.*') ]]"
+run -r a -y
+check "normal -r: no temp copy left, no server key in backups" "[[ $RC -eq 0 ]] && [[ -z \$(find $WG_DIR -name '.wgsetup.*') ]] && ! grep -rq EXISTINGSECRET $WG_DIR/backups"
+
+echo "== 31 ufw: a port rule limited to some sources does not count as allowed"
+new_scenario; printf 'Status: active\n\nTo  Action  From\n51820/udp                  ALLOW       203.0.113.0/24\n' >"$FAKE/ufw_status"; run -y
+check "restricted existing rule: the general allow is still added" "grep -q '^ufw allow 51820/udp' $FAKE/log"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

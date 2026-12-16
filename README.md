@@ -57,7 +57,7 @@ What it does:
 - Creates a new key pair for the interface (`/etc/wireguard/wgN.key`, `wgN.pub`) and `wgN.conf`, all mode 600.
 - Turns on IPv4 forwarding and makes it persistent with its own `/etc/sysctl.d/99-wireguard-wgN.conf` (other sysctl files are not trusted, because a later one can switch it off).
 - Adds NAT for the VPN subnet in the config's `PostUp`/`PostDown`, active only while the interface is up and not tied to the name of the outbound interface.
-- Also in `PostUp`/`PostDown`: when ufw is **not** active at the time the interface starts, `FORWARD` accept rules from the VPN to the current default interface (plus replies), so clients get internet even when the `FORWARD` policy is `DROP` (common with Docker). When ufw is active, no such rules are added and ufw's route rule decides. All rules are checked before adding, so they never pile up.
+- Also in `PostUp`/`PostDown`: when ufw is **not** active at the time the interface starts, `FORWARD` accept rules for the VPN interface (plus replies), so clients get internet even when the `FORWARD` policy is `DROP` (common with Docker). When ufw is active, no such rules are added and ufw's route rule decides. Every rule is tagged `wg-server-setup-wgN`, checked before adding so it never piles up, and `PostDown` removes only those tagged rules, never rules you added yourself.
 - Enables and starts `wg-quick@wgN`.
 
 Values you give are checked: a port in use, a subnet that overlaps a network on the server or another WireGuard interface, or an existing interface name stops the script before anything changes.
