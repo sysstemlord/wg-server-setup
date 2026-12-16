@@ -130,7 +130,9 @@ Configs with `SaveConfig = true` lose the `# Client:` comments when the interfac
 - **firewalld active:** it does not manage firewalld and tells you what to open.
 - **No ufw:** no ufw rules are added. The `FORWARD` and NAT rules in the config still let VPN traffic through. Remember to allow the UDP port in any cloud provider firewall too.
 
-Like any NAT VPN without extra rules, clients can reach any network the server can route to, on any of its interfaces (its LANs, other VPN subnets). Docker's own isolation rules still apply. Restrict this with ufw if you need to: when ufw is active, its rules decide what VPN clients may reach.
+Like any NAT VPN without extra rules, clients can reach any network the server can route to, on any of its interfaces (its LANs, other VPN subnets). Restrict this with ufw if you need to: when ufw is active, its rules decide what VPN clients may reach.
+
+**Docker:** when ufw is not active, the `FORWARD` accept rule for the VPN interface comes before Docker's own rules. Depending on the Docker version, VPN clients can then reach container ports that were never published: in testing they could with Docker 28.0.4 (Ubuntu 22.04 and 24.04) and could not with Docker 29.10.1. If the server runs containers that VPN clients must not reach, enable ufw (its route rules then decide) or add your own `DROP` rules for the Docker networks in the `DOCKER-USER` chain.
 
 ## Requirements
 

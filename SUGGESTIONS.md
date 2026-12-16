@@ -409,3 +409,32 @@ prefer tests without root, skip the `EUID` check when `WG_SETUP_TEST` is set
 (the tests never touch the real system anyway).
 
 > **Response (fixed in 2b04404):** The script now skips its root check only when `WG_SETUP_TEST` is set. Outside test mode it still refuses to run without root, and a new check (section 35) confirms that: it runs the script as a normal user without test mode and expects "run as root". The README says `bash tests/run-tests.sh` again, with no sudo. Full suite: 231/231 as root and 231/231 as a normal user.
+
+---
+
+# Round 5 - integration tests and CI (commits c71db51 onward)
+
+Added `tests/integration.sh` (real system, disposable VM or CI only) and
+`.github/workflows/tests.yml` (unit tests + integration tests on Ubuntu 22.04
+and 24.04 on every push). `tests/run-tests.sh` is unchanged. Integration
+result: 123/123 on a fresh LMDE 7 VM (Docker 29.10.1), and on the GitHub
+runners everything except the point below.
+
+## R5-1. VPN clients can reach unpublished Docker ports (documented, not changed)
+
+When ufw is not active, PostUp inserts `FORWARD -i wgN -j ACCEPT` at the top
+of the FORWARD chain, before Docker's chains, so Docker's isolation rule
+(`DOCKER ! -i docker0 -o docker0 -j DROP`) is never reached. With Docker
+28.0.4 (GitHub runners, Ubuntu 22.04 and 24.04) a VPN client reached an
+unpublished container port; with Docker 29.10.1 (the VM) it did not. This
+reverses the withdrawal of the Docker part of R2-1, which was based only on
+the VM.
+
+Decision (owner): document it, do not change the rules. The README now says
+so and gives the ways to restrict it (ufw, or DROP rules in `DOCKER-USER`).
+The integration test reports the result as a NOTE instead of failing.
+
+A possible code fix if it is wanted later: append the two FORWARD rules
+(`-A`) instead of inserting them, so they come after Docker's chains; the
+trade-off is a server with its own catch-all REJECT at the end of FORWARD,
+where VPN forwarding would then be blocked.
