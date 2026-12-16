@@ -143,3 +143,13 @@ bash tests/run-tests.sh
 ```
 
 The tests run the script against simulated servers (fake `ip`, `ss`, `ufw`, `systemctl`, `sysctl` and `wg`) in temporary folders. They do not touch the real network, firewall or WireGuard, so they are safe to run anywhere. They run as a normal user: in test mode the script skips its root check (outside test mode it still refuses to run without root).
+
+### Integration tests (real system)
+
+```bash
+sudo WG_INTEGRATION_DISPOSABLE=yes bash tests/integration.sh
+```
+
+`tests/integration.sh` runs the script for real: it installs WireGuard, creates interfaces, enables ufw and changes iptables and sysctl, then checks real client traffic through a network namespace (with Docker's `FORWARD DROP` policy, with and without ufw), the firewall hooks, rollbacks, `SaveConfig = true`, removing and restoring clients, and the ufw edge cases. **Run it only on a throwaway Debian/Ubuntu VM or a CI runner**; it refuses to start without `WG_INTEGRATION_DISPOSABLE=yes`.
+
+Both test suites run automatically on GitHub Actions for every push (`.github/workflows/tests.yml`): the unit tests, and the integration tests on Ubuntu 22.04 and 24.04. Two things are still checked by hand on a VM: a reboot, and ufw with a translated (non-English) output.
