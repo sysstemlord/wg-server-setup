@@ -242,8 +242,10 @@ ipfwd_ok() {
 # ufw_add ARGS... : runs ufw (English output, whatever the locale) and sets
 # UFW_NEW=1 only if every rule it reports was newly added. If any part already
 # existed, UFW_NEW=0, so a rollback never deletes a rule that was there before.
+# ufw reports a part that existed as "Skipping ..." (same comment) or as
+# "Rule updated" (it existed with another comment, which ufw replaced).
 ufw_add() {
-  local out
+  local out existed=0
   out=$(LC_ALL=C ufw "$@" 2>&1) || true
   echo "$out"
   UFW_NEW=0
@@ -252,9 +254,13 @@ ufw_add() {
     UFW_FAILED=1
     return 0
   fi
-  if grep -q 'Rule added' <<<"$out" && ! grep -qi 'skipping' <<<"$out"; then UFW_NEW=1; fi
-  if grep -q 'Rule added' <<<"$out" && grep -qi 'skipping' <<<"$out"; then
+  grep -qiE 'skipping|rule updated' <<<"$out" && existed=1
+  if grep -q 'Rule added' <<<"$out" && (( ! existed )); then UFW_NEW=1; fi
+  if grep -q 'Rule added' <<<"$out" && (( existed )); then
     warn "part of this rule already existed, so this run will not remove it if it fails later"
+  fi
+  if grep -qi 'rule updated' <<<"$out"; then
+    warn "ufw changed the comment of an existing rule to the one above (ufw $*); the rule itself is unchanged"
   fi
   return 0
 }
