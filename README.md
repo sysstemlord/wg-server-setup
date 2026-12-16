@@ -113,7 +113,15 @@ Linux clients need `resolvconf` or `systemd-resolved` for the `DNS` line; use `-
 Again, every option has a default. For reference:
 
 ```bash
-sudo bash wg-server-setup.sh -c laptop -n wg1 -k 'xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=' -i 10.8.5.20 -e vpn.example.com:51821 -d 9.9.9.9,149.112.112.112 -a 10.8.5.0/24,192.168.1.0/24 -y
+sudo bash wg-server-setup.sh \
+  -c laptop \
+  -n wg1 \
+  -k 'xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=' \
+  -i 10.8.5.20 \
+  -e vpn.example.com:51821 \
+  -d 9.9.9.9,149.112.112.112 \
+  -a 10.8.5.0/24,192.168.1.0/24 \
+  -y
 ```
 
 - `-c laptop`: client name
