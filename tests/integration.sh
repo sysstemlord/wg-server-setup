@@ -75,7 +75,12 @@ fi
 [[ -e $W ]] && { echo "Not a fresh system: $W exists."; exit 2; }
 ufw --force disable >/dev/null 2>&1
 HAVE_DOCKER=0
-if command -v docker >/dev/null && systemctl start docker 2>/dev/null; then HAVE_DOCKER=1; else iptables -P FORWARD DROP; fi
+command -v docker >/dev/null && systemctl start docker 2>/dev/null && HAVE_DOCKER=1
+echo "FORWARD policy found: $(iptables -S FORWARD | head -1)"
+if (( HAVE_DOCKER )); then
+  echo "docker $(docker version -f '{{.Server.Version}}' 2>/dev/null), raw-table DOCKER rules: $(iptables -t raw -S 2>/dev/null | grep -c -i docker)"
+fi
+iptables -P FORWARD DROP          # the hard case (Docker usually sets it; force it everywhere)
 OUT_IF=$(ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
 OUT_CIDR=$(ip -4 -o addr show dev "$OUT_IF" | awk '{print $4; exit}')
 echo "default interface $OUT_IF ($OUT_CIDR), docker=$HAVE_DOCKER, $(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r)"
@@ -112,7 +117,7 @@ t "sysctl file removed" test ! -e /etc/sysctl.d/99-wireguard-wg0.conf
 t "ip_forward back to 0" bash -c '[[ $(sysctl -n net.ipv4.ip_forward) == 0 ]]'
 t "no wg0 interface, unit not enabled" bash -c '! ip link show wg0 && ! systemctl is-enabled wg-quick@wg0'
 t "firewall rules identical to before" bash -c '[[ "$(iptables-save | grep -v "^#" | sed "s/\[[0-9:]*\]//")" == "$0" ]]' "$before"
-if (( HAVE_DOCKER )); then systemctl start docker; else iptables -P FORWARD DROP; fi
+(( HAVE_DOCKER )) && systemctl start docker; iptables -P FORWARD DROP
 
 hdr "3. server setup (-y), ufw inactive"
 run -y >"$WORK/setup-wg0.log" 2>&1; rc=$?
