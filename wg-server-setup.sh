@@ -228,7 +228,7 @@ ask() {
   [[ $ans == y || $ans == yes ]]
 }
 
-ufw_active() { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; }
+ufw_active() { command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi '^Status: active'; }
 firewalld_active() { command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; }
 
 # ipfwd_ok: forwarding is on now AND one of this script's own sysctl files
@@ -259,9 +259,9 @@ ufw_add() {
   return 0
 }
 
-# ufw_port_allowed PORT: an ALLOW rule for PORT (udp or any protocol) exists
+# ufw_port_allowed PORT: an ALLOW rule for PORT (udp or any protocol) from anywhere exists
 ufw_port_allowed() {
-  LC_ALL=C ufw status 2>/dev/null | grep -qE "^$1(/udp)?( \(v6\))?[[:space:]]+ALLOW"
+  LC_ALL=C ufw status 2>/dev/null | grep -qE "^$1(/udp)?( \(v6\))?[[:space:]]+ALLOW( IN)?[[:space:]]+Anywhere"
 }
 
 # take_lock: only one run at a time (two runs could pick the same address)
@@ -292,11 +292,15 @@ cleanup() {
   local rc=$? f
   trap - EXIT
   if [[ -n $NEW_TMP ]]; then rm -f -- "$NEW_TMP"; fi
+  # the full config copy used by -r holds the server's private key: it must
+  # never outlive the run, whatever the outcome (restored below first if needed)
+  if [[ -n $RESTORE_FROM ]] && (( rc == 0 || ! STARTED || DONE )); then rm -f -- "$RESTORE_FROM"; fi
   if (( rc != 0 && STARTED && ! DONE )) && [[ $MODE == remove ]]; then
     set +e
     if [[ -n $RESTORE_FROM ]]; then
       echo "Removing the client failed. Putting $WG_DIR/$NAME.conf back as it was..." >&2
-      cat -- "$RESTORE_FROM" >"$WG_DIR/$NAME.conf" && rm -f -- "$RESTORE_FROM"
+      cat -- "$RESTORE_FROM" >"$WG_DIR/$NAME.conf" && rm -f -- "$RESTORE_FROM" \
+        || echo "Could not restore it automatically. The previous version is in $RESTORE_FROM; copy it back, then delete it." >&2
     fi
   elif (( rc != 0 && STARTED && ! DONE )) && [[ $MODE == client ]]; then
     set +e
@@ -543,8 +547,9 @@ remove_client() {
   if [[ -n $FIRST ]]; then
     [[ -d $WG_DIR/backups ]] || mkdir -m 700 "$WG_DIR/backups"
     # a full copy, only until this run is done, to put the config back on failure
-    RESTORE_FROM=$(mktemp "$WG_DIR/.wgsetup.XXXXXX")
-    cat -- "$CONF" >"$RESTORE_FROM"
+    NEW_TMP=$(mktemp "$WG_DIR/.wgsetup.XXXXXX")      # cleaned up if interrupted while copying
+    cat -- "$CONF" >"$NEW_TMP"
+    RESTORE_FROM=$NEW_TMP; NEW_TMP=""                 # only a complete copy is ever restored
     info "Saving the removed block to $BK"
     awk -v a="$FIRST" -v b="$LAST" 'NR >= a && NR <= b' "$CONF" | new_file "$BK" 600
     CREATED=()                                    # keep the block backup even if a later step fails
@@ -989,8 +994,8 @@ main() {
   printf '  %-20s %s\n' "New files" "$WG_DIR/$NAME.conf, $NAME.key, $NAME.pub (new key pair; nothing is overwritten)"
   printf '  %-20s %s\n' "IP forwarding" "$pers_note"
   printf '  %-20s %s\n' "NAT + forwarding" "MASQUERADE for $SUBNET, in the config's PostUp/PostDown (only while $NAME is up)."
-  printf '  %-20s %s\n' "" "When ufw is not active, also FORWARD accept rules from $NAME to the default"
-  printf '  %-20s %s\n' "" "interface (works even if the FORWARD policy is DROP). With ufw, ufw decides."
+  printf '  %-20s %s\n' "" "When ufw is not active, also FORWARD accept rules for $NAME (works even if the"
+  printf '  %-20s %s\n' "" "FORWARD policy is DROP). With ufw active, ufw decides. Only tagged rules are removed."
   if (( ${#PKGS[@]} )); then printf '  %-20s %s\n' "Packages" "install ${PKGS[*]}"; fi
   printf '  %-20s %s\n' "Service" "enable and start wg-quick@$NAME"
   if [[ $ufw_state == active ]]; then
@@ -1046,15 +1051,22 @@ main() {
     sysctl -q -w net.ipv4.ip_forward=1
   fi
 
-  # FORWARD rules, decided each time the interface starts: none while ufw is
-  # active (its route rule is in charge then), otherwise only VPN -> the
-  # current default interface, plus the replies. No "#" allowed: wg-quick
-  # treats it as a comment.
-  local FWD_UP FWD_DOWN
-  # shellcheck disable=SC2016
-  FWD_UP='ufw status 2>/dev/null | grep -q "^Status: active" || { o=$(ip -4 route show default | awk '"'"'{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}'"'"'); [ -z "$o" ] || { iptables -C FORWARD -i %i -o "$o" -j ACCEPT 2>/dev/null || iptables -I FORWARD -i %i -o "$o" -j ACCEPT; iptables -C FORWARD -i "$o" -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD -i "$o" -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; }; }'
-  # shellcheck disable=SC2016
-  FWD_DOWN='iptables -S FORWARD 2>/dev/null | grep -E -- "^-A FORWARD (-i %i -o [^ ]+ -j ACCEPT|-i [^ ]+ -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT)$" | sed "s/^-A /-D /" | while read -r r; do iptables $r; done; true'
+  # Firewall hooks. FORWARD rules are decided each time the interface starts:
+  # none while ufw is active (its route rule is in charge, and ufw's output is
+  # read with LC_ALL=C), otherwise accept traffic from the VPN and its replies.
+  # Not tied to any outbound interface name. Every rule carries the comment
+  # "wg-server-setup NAME", and PostDown deletes only exact rules with that
+  # comment, so rules someone else added are never touched.
+  # No "#" allowed: wg-quick treats it as the start of a comment.
+  local TAG="-m comment --comment wg-server-setup-%i"
+  local F1="FORWARD -i %i $TAG -j ACCEPT"
+  local F2="FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED $TAG -j ACCEPT"
+  local NAT="POSTROUTING -s $SUBNET ! -d $SUBNET $TAG -j MASQUERADE"
+  local FWD_UP NAT_UP FWD_DOWN NAT_DOWN
+  FWD_UP="LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active' || { iptables -C $F1 2>/dev/null || iptables -I $F1; iptables -C $F2 2>/dev/null || iptables -I $F2; }"
+  NAT_UP="iptables -t nat -C $NAT 2>/dev/null || iptables -t nat -A $NAT"
+  FWD_DOWN="iptables -D $F1 2>/dev/null; iptables -D $F2 2>/dev/null; true"
+  NAT_DOWN="iptables -t nat -D $NAT 2>/dev/null || true"
 
   info "Writing $WG_DIR/$NAME.conf"
   new_file "$WG_DIR/$NAME.conf" <<EOF
@@ -1064,9 +1076,9 @@ Address = $ADDR
 ListenPort = $PORT
 PrivateKey = $priv
 PostUp = $FWD_UP
-PostUp = iptables -t nat -C POSTROUTING -s $SUBNET ! -d $SUBNET -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s $SUBNET ! -d $SUBNET -j MASQUERADE
+PostUp = $NAT_UP
 PostDown = $FWD_DOWN
-PostDown = iptables -t nat -D POSTROUTING -s $SUBNET ! -d $SUBNET -j MASQUERADE 2>/dev/null || true
+PostDown = $NAT_DOWN
 EOF
   priv=""
 
