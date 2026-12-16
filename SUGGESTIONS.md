@@ -365,3 +365,45 @@ Every earlier item was checked against the final code by a behavioural test in `
 | R3-1, R3-2 | [32] [33] |
 
 The new round 3 checks fail on ac2ef2c and pass now. Also checked with the real tools in a network namespace: the hooks with real iptables, and the ufw status matching and `Rule added` / `Rule updated` handling with real ufw. Not tested: a real kernel WireGuard interface, and a translated ufw (none is installed here either).
+
+---
+
+# Round 4 - VM check of 562f1cc, and one fix (commit 9d0cddd)
+
+Real VM, state left by round 3 (wg0 dead because ufw was enabled after its
+setup, wg7 set up with the firewall rules declined). The pinned download's
+SHA-256 matches and equals `main`.
+
+Confirmed on the real system:
+
+- R3-2: `-l` flags wg0 (port and route rule missing) and wg6/wg7 with the
+  exact fix commands, and does not flag interfaces whose rules exist (also a
+  port rule with a user comment). `-c` on wg0 warns, adds both rules with
+  `-y`, and the old client that was dead works again (new client too).
+  Declining interactively: warns, adds no rule, client still added.
+- R3-1: with only the IPv6 half of the port rule, the IPv4 rule is now added;
+  the client handshakes and has internet.
+
+## R4-1. "Rule updated" counted as new: rollback deleted the user's rule (fixed here)
+
+With only the IPv6 half present but with another comment, `ufw allow PORT/udp
+comment ...` answers `Rule added` + `Rule updated (v6)`. `ufw_add` only
+treated `Skipping` as "already existed", so `UFW_NEW=1`, and a rollback ran
+`ufw delete allow PORT/udp`, which removed the user's pre-existing IPv6 rule.
+Confirmed with real ufw: after a failed run, the `# mine6` rule was gone.
+
+Fixed directly in 9d0cddd (small and certain): `ufw_add` treats `Rule updated`
+like `Skipping` (the part existed before, so it is never removed on
+rollback), and warns that ufw replaced the existing rule's comment. New check
+in `tests/run-tests.sh` section 22; it fails on 562f1cc and passes now (230/230).
+Re-checked with real ufw: after a failed run the user's IPv6 rule is still
+there; the newly added IPv4 half also stays, as the README already promises
+for partly existing rules. README updated to mention the comment change.
+
+## R4-2. The tests need root (README said they do not)
+
+`tests/run-tests.sh` fails almost everything as a normal user (89 passed,
+140 failed), because the script exits with "run as root" even in test mode.
+As root, everything passes. README now says to run them with `sudo`. If you
+prefer tests without root, skip the `EUID` check when `WG_SETUP_TEST` is set
+(the tests never touch the real system anyway).
