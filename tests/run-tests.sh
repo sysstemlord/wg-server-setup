@@ -59,6 +59,7 @@ fi
 echo "ufw $*" >>"$F/log"; echo "LC_ALL=${LC_ALL:-}" >>"$F/ufw_env"
 if [[ -n ${FAKE_UFW_ERROR:-} ]]; then echo "ERROR: problem running ufw-init"; exit 1
 elif [[ -n ${FAKE_UFW_MIXED:-} && "$*" == *"$FAKE_UFW_MIXED"* ]]; then printf 'Skipping adding existing rule\nRule added (v6)\n'
+elif [[ -n ${FAKE_UFW_V6UPD:-} && "$*" == *"$FAKE_UFW_V6UPD"* ]]; then printf 'Rule added\nRule updated (v6)\n'
 elif [[ -n ${FAKE_UFW_EXISTING:-} && "$*" == *"$FAKE_UFW_EXISTING"* ]]; then echo "Skipping adding existing rule"; else echo "Rule added"; fi
 EOF
   cat >"$T/bin/systemctl" <<'EOF'
@@ -472,6 +473,8 @@ check "ufw runs with LC_ALL=C" "grep -qx 'LC_ALL=C' $FAKE/ufw_env && ! grep -qvx
 new_scenario; echo "Status: active" >"$FAKE/ufw_status"; FAKE_UFW_MIXED="51820/udp" FAKE_SYSTEMCTL_FAIL=1 run -y
 check "v4 existed, v6 added: warned, and not deleted on rollback" "grep -q 'already existed' $T/out && ! grep -q '^ufw delete allow 51820/udp' $FAKE/log"
 check "the fully new route rule is still rolled back" "grep -q '^ufw route delete allow in on wg0' $FAKE/log"
+new_scenario; echo "Status: active" >"$FAKE/ufw_status"; FAKE_UFW_V6UPD="51820/udp" FAKE_SYSTEMCTL_FAIL=1 run -y
+check "v6 existed with another comment (Rule updated): warned, and not deleted on rollback" "grep -q 'already existed' $T/out && grep -q 'changed the comment' $T/out && ! grep -q '^ufw delete allow 51820/udp' $FAKE/log"
 
 new_scenario; printf 'Status: active\n\nTo  Action  From\n51820/udp                  ALLOW       Anywhere\n51820/udp (v6)             ALLOW       Anywhere (v6)\n' >"$FAKE/ufw_status"; run -y
 check "existing ufw port rule left alone (not relabelled)" "! grep -q '^ufw allow 51820/udp' $FAKE/log && grep -q 'already allowed' $T/out && grep -q '^ufw route allow' $FAKE/log"
