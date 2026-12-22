@@ -33,8 +33,8 @@ sudo bash wg-server-setup.sh -r laptop
 To be sure you run exactly the reviewed version, download it from a fixed commit and check its SHA-256:
 
 ```bash
-curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/2b04404d7b711388ff546432ca6da01de669c054/wg-server-setup.sh
-echo "c3334f7e75e2ed6d7db9dc5ef094cbbc1498e2e2f9c0f7beb0fbf9eb01c8fd82  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
+curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/9ab8b82e8cae2f296210f510fdc87b032b1eacf4/wg-server-setup.sh
+echo "ce41090b291dd723bb4992477523a7c71ea7fb6bb371a1a517f21cf70cad9d48  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
 ## Server setup
@@ -78,7 +78,7 @@ sudo bash wg-server-setup.sh -n wg1 -p 51821 -i 10.8.5.1/24 -y
 ## Adding clients
 
 ```
-sudo bash wg-server-setup.sh -c NAME [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-a CIDRS] [-y]
+sudo bash wg-server-setup.sh -c NAME [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-a CIDRS] [-P] [-y]
 ```
 
 | Option | Meaning | Default |
@@ -90,12 +90,13 @@ sudo bash wg-server-setup.sh -c NAME [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PO
 | `-e HOST[:PORT]` | endpoint the client connects to | this server's public IPv4 and the interface's port |
 | `-d DNS` | DNS servers for the client, or `none` for no DNS line | `1.1.1.1, 1.0.0.1` |
 | `-a CIDRS` | split tunnel: only these networks go through the VPN, e.g. `10.8.0.0/24` | everything (`0.0.0.0/0, ::/0`) |
+| `-P` | also add a preshared key on both sides (extra protection; use it only if the client supports preshared keys) | no preshared key |
 
 What it does:
 
 1. Checks that a WireGuard server exists (otherwise it tells you to set one up first).
 2. Adds a `[Peer]` block (tagged `# Client: NAME`) to `wgN.conf`, and adds the peer to the running interface with `wg set`, so there is no restart and no dropped connections.
-3. Writes the client config to `/etc/wireguard/clients/wgN/NAME.conf` (mode 600) and the client's public key to `NAME.pub`. By default all traffic goes through the VPN; IPv6 is included so it is blocked rather than leaking outside the tunnel (the server is IPv4 only). A preshared key is used on both sides.
+3. Writes the client config to `/etc/wireguard/clients/wgN/NAME.conf` (mode 600) and the client's public key to `NAME.pub`. By default all traffic goes through the VPN; IPv6 is included so it is blocked rather than leaking outside the tunnel (the server is IPv4 only). A preshared key is added only with `-P`. Clients added earlier with one keep it and keep working.
 
 **Two ways to handle the client's keys:**
 
@@ -121,6 +122,7 @@ sudo bash wg-server-setup.sh \
   -e vpn.example.com:51821 \
   -d 9.9.9.9,149.112.112.112 \
   -a 10.8.5.0/24,192.168.1.0/24 \
+  -P \
   -y
 ```
 
@@ -131,6 +133,7 @@ sudo bash wg-server-setup.sh \
 - `-e vpn.example.com:51821`: the endpoint the client connects to (a host name or IP, optionally with a port)
 - `-d 9.9.9.9,149.112.112.112`: DNS servers for the client (`-d none` leaves out the DNS line)
 - `-a 10.8.5.0/24,192.168.1.0/24`: split tunnel, so only these networks go through the VPN (default: everything)
+- `-P`: add a preshared key on both sides (leave it out for clients that do not support one)
 - `-y`: no questions, and any missing ufw rules are added
 
 **Note: `-n` and `-i` depend on the mode.** `-c` (or `-r`) switches the command to client mode, and these two options change meaning with it:
@@ -153,7 +156,7 @@ sudo bash wg-server-setup.sh -r NAME [-n IFACE] [-y]
 
 `-r` removes one client: it finds the interface that has it (asks if several do, or use `-n`), shows a plan, and after you confirm:
 
-- saves just the removed `[Peer]` block to `/etc/wireguard/backups/` (the client's public and preshared key, no server key) and prints the one-line command to undo,
+- saves just the removed `[Peer]` block to `/etc/wireguard/backups/` (the client's public key and its preshared key if it has one, no server key) and prints the one-line command to undo,
 - removes exactly that client's `[Peer]` block from `wgN.conf`,
 - removes the peer from the running interface (other clients stay connected),
 - deletes the client's files from `clients/wgN/` (a revoked private key is useless).
