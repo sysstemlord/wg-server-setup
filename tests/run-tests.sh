@@ -335,9 +335,8 @@ check "client full tunnel incl. IPv6 (no leak), keepalive, DNS" "grep -qx 'Allow
 check "server conf: original content untouched (only appended)" "[[ \"\$(head -c $osize $WG_DIR/wg0.conf)\" == \"$orig\" ]]"
 cpub=$(printf '%s\n' "$(grep '^PrivateKey' "$CF" | sed 's/.*= //')" | FAKE="$FAKE" "$T/bin/wg" pubkey)
 check "server peer block has the client's public key and /32" "peerline laptop wg0 | grep -qx 'PublicKey = $cpub' && peerline laptop wg0 | grep -qx 'AllowedIPs = 10.8.0.3/32'"
-check "preshared key identical on both sides" "[[ -n \$(grep '^PresharedKey' $CF) ]] && [[ \$(grep '^PresharedKey' $CF) == \$(peerline laptop wg0 | grep '^PresharedKey') ]]"
-check "added live with wg set (no restart)" "grep -q '^wg set wg0 peer $cpub preshared-key .* allowed-ips 10.8.0.3/32' $FAKE/log && ! grep -q 'systemctl' $FAKE/log"
-check "live psk = file psk" "[[ \$(awk '{print \$4}' $FAKE/peers) == \$(grep '^PresharedKey' $CF | sed 's/.*= //') ]]"
+check "default: no preshared key on either side" "! grep -qi presharedkey $CF && ! peerline laptop wg0 | grep -qi presharedkey"
+check "added live with wg set, no preshared-key (no restart)" "grep -q '^wg set wg0 peer $cpub allowed-ips 10.8.0.3/32' $FAKE/log && ! grep -q 'preshared-key' $FAKE/log && ! grep -q 'systemctl' $FAKE/log"
 check "QR code shown" "grep -q FAKE-QR-CODE $T/out"
 check "hint to delete the file" "grep -q 'sudo rm $CF' $T/out"
 check "wg0 key files untouched" "[[ \$(cat $WG_DIR/wg0.key) == OLDKEYwg0 ]]"
@@ -538,9 +537,9 @@ cp "$WG_DIR/wg0.conf" "$T/before.conf"; lpub=$(cat "$WG_DIR/clients/wg0/phone.pu
 : >"$FAKE/log"; run -r phone -y
 check "-r exit 0" "[[ $RC -eq 0 ]]"
 n=$(grep -n '^# Client: phone ' "$T/before.conf" | cut -d: -f1)
-check "exactly phone's 6 lines removed (blank, name, [Peer], 3 keys), nothing else" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+4)) 'NR<a || NR>b' $T/before.conf) $WG_DIR/wg0.conf"
+check "exactly phone's 5 lines removed (blank, name, [Peer], 2 keys), nothing else" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+3)) 'NR<a || NR>b' $T/before.conf) $WG_DIR/wg0.conf"
 check "the other peers keep their keys and IPs" "peerline laptop wg0 | grep -q '10.8.0.3/32' && peerline tablet wg0 | grep -q '10.8.0.5/32' && grep -qx 'AllowedIPs = 10.8.0.2/32' $WG_DIR/wg0.conf"
-check "backup holds only phone's block (no server key)" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+4)) 'NR>=a && NR<=b' $T/before.conf) \$(ls $WG_DIR/backups/wg0.phone.peer.*) && ! grep -q EXISTINGSECRET $WG_DIR/backups/*"
+check "backup holds only phone's block (no server key)" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+3)) 'NR>=a && NR<=b' $T/before.conf) \$(ls $WG_DIR/backups/wg0.phone.peer.*) && ! grep -q EXISTINGSECRET $WG_DIR/backups/*"
 check "prints how to undo" "grep -q 'To undo: .*cat .*wg0.phone.peer' $T/out"
 check "removed from the running interface" "grep -q '^wg set wg0 peer $lpub remove' $FAKE/log && ! grep -q '$lpub' $FAKE/peers"
 check "revoked client's files deleted, nowhere else kept" "[[ ! -e $WG_DIR/clients/wg0/phone.conf && ! -e $WG_DIR/clients/wg0/phone.pub ]] && [[ \$(ls $WG_DIR/backups/) == wg0.phone.peer.* ]]"
@@ -677,6 +676,31 @@ elif command -v runuser >/dev/null && id nobody >/dev/null 2>&1; then
 else
   echo "  SKIP  root check (no runuser/nobody)"
 fi
+
+echo "== 36 preshared key: off by default, -P adds one"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820
+# a client that already has a preshared key (made by an earlier version)
+printf '\n# Client: old (added by an earlier version)\n[Peer]\nPublicKey = OLDCLIENTKEY\nPresharedKey = OLDPSK\nAllowedIPs = 10.8.0.3/32\n' >>"$WG_DIR/wg0.conf"
+before_srv=$(cat "$WG_DIR/wg0.conf"); : >"$FAKE/log"
+run -c plain -y; CF=$WG_DIR/clients/wg0/plain.conf
+check "default on an existing, running interface: exit 0, no preshared key" "[[ $RC -eq 0 ]] && ! grep -qi presharedkey $CF && ! peerline plain wg0 | grep -qi presharedkey"
+check "default: plan says none, and how to add one" "grep -q 'Preshared key *none (add -P for one)' $T/out"
+check "default: client file still complete" "grep -q '^PrivateKey = ' $CF && grep -q '^PublicKey = ' $CF && grep -qx 'Endpoint = 203.0.113.7:51820' $CF && grep -qx 'AllowedIPs = 0.0.0.0/0, ::/0' $CF && peerline plain wg0 | grep -q '^AllowedIPs = 10.8.0.4/32'"
+check "existing client with a preshared key untouched" "[[ \"\$(head -c \${#before_srv} $WG_DIR/wg0.conf)\" == \"\$before_srv\" ]] && peerline old wg0 | grep -qx 'PresharedKey = OLDPSK'"
+: >"$FAKE/log"; run -c strong -P -y; CF=$WG_DIR/clients/wg0/strong.conf
+check "-P: plan says a preshared key is added" "grep -q 'Preshared key *new, added on both sides (-P)' $T/out"
+check "-P: same preshared key on both sides" "[[ -n \$(grep '^PresharedKey' $CF) ]] && [[ \$(grep '^PresharedKey' $CF) == \$(peerline strong wg0 | grep '^PresharedKey') ]]"
+check "-P: added live with that preshared key" "grep -q '^wg set wg0 peer .* preshared-key .* allowed-ips 10.8.0.5/32' $FAKE/log && [[ \$(awk '\$3 == \"10.8.0.5/32\" {print \$4}' $FAKE/peers) == \$(grep '^PresharedKey' $CF | sed 's/.*= //') ]]"
+run -c own -P -k "$(head -c32 /dev/urandom | base64)" -y
+check "-P with -k: preshared key on both sides" "[[ $RC -eq 0 ]] && grep -q '^PresharedKey' $WG_DIR/clients/wg0/own.conf && peerline own wg0 | grep -q '^PresharedKey'"
+run -r plain -y
+check "-r of a client without one: message does not mention a preshared key" "[[ $RC -eq 0 ]] && grep -q 'removed block is in' $T/out && ! grep -q \"holds the client's preshared key\" $T/out"
+cp "$WG_DIR/wg0.conf" "$T/bs.conf"; n=$(grep -n '^# Client: strong ' "$T/bs.conf" | cut -d: -f1)
+run -r strong -y
+check "-r of a -P client: exactly its 6 lines removed (incl. PresharedKey)" "cmp -s <(awk -v a=$((n-1)) -v b=$((n+4)) 'NR<a || NR>b' $T/bs.conf) $WG_DIR/wg0.conf"
+check "-r of a -P client: message mentions its preshared key" "[[ $RC -eq 0 ]] && grep -q \"holds the client's preshared key\" $T/out"
+run -P -y
+check "-P without -c refused" "[[ $RC -ne 0 ]] && grep -q 'only used with -c' $T/out"
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"

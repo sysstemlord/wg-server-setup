@@ -11,7 +11,7 @@
 #   -n NAME       interface name, e.g. wg1 (must not exist)
 #
 # Add a client:
-#   sudo ./wg-server-setup.sh -c CLIENT [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-a CIDRS] [-y]
+#   sudo ./wg-server-setup.sh -c CLIENT [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-a CIDRS] [-P] [-y]
 #   -c CLIENT     client name, e.g. laptop (must not exist on that interface)
 #   -n IFACE      server interface to add it to (asked if there are several)
 #   -k PUBKEY     the client's own public key (otherwise asked; Enter generates a key pair)
@@ -19,6 +19,7 @@
 #   -e HOST       endpoint the client connects to (default: this server's public IPv4)
 #   -d DNS        DNS servers for the client (default: 1.1.1.1, 1.0.0.1; "none" to omit)
 #   -a CIDRS      split tunnel: only these networks through the VPN (default: everything)
+#   -P            also add a preshared key on both sides (default: none)
 #
 # List clients:   sudo ./wg-server-setup.sh -l
 # Remove client:  sudo ./wg-server-setup.sh -r CLIENT [-n IFACE] [-y]
@@ -60,7 +61,7 @@ Server setup:
   -n NAME       interface name, e.g. wg1 (must not exist)
 
 Add a client:
-  sudo ./wg-server-setup.sh -c CLIENT [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-a CIDRS] [-y]
+  sudo ./wg-server-setup.sh -c CLIENT [-n IFACE] [-k PUBKEY] [-i IP] [-e HOST[:PORT]] [-d DNS] [-a CIDRS] [-P] [-y]
   -c CLIENT     client name, e.g. laptop (must not exist on that interface)
   -n IFACE      server interface to add it to (asked if there are several)
   -k PUBKEY     the client's own public key (otherwise asked; Enter generates a key pair)
@@ -69,6 +70,8 @@ Add a client:
   -d DNS        DNS servers for the client (default: 1.1.1.1, 1.0.0.1; "none" for no DNS line)
   -a CIDRS      split tunnel: only these networks go through the VPN, e.g. 10.8.0.0/24
                 (default: everything, 0.0.0.0/0 and ::/0)
+  -P            also add a preshared key on both sides (extra protection;
+                default: none, since not every client supports it)
 
 List clients:   sudo ./wg-server-setup.sh -l
 Remove client:  sudo ./wg-server-setup.sh -r CLIENT [-n IFACE] [-y]
@@ -558,7 +561,7 @@ remove_client() {
   printf '  %-18s %s\n' "Client" "$CNAME  (key ${KEY:0:10}...)"
   if [[ -n $FIRST ]]; then
     printf '  %-18s %s\n' "Server config" "remove its [Peer] block (lines $FIRST-$LAST) from $CONF"
-    printf '  %-18s %s\n' "Backup" "$BK (just that block: the client's public and preshared key)"
+    printf '  %-18s %s\n' "Backup" "$BK (just that block: the client's public key and preshared key, if any)"
   fi
   if (( INLIVE )); then printf '  %-18s %s\n' "Running $NAME" "remove the peer now (other clients stay connected)"; fi
   local DEL=()
@@ -579,7 +582,7 @@ remove_client() {
     cat -- "$CONF" >"$NEW_TMP"
     RESTORE_FROM=$NEW_TMP; NEW_TMP=""                 # only a complete copy is ever restored
     info "Saving the removed block to $BK"
-    awk -v a="$FIRST" -v b="$LAST" 'NR >= a && NR <= b' "$CONF" | new_file "$BK" 600
+    new_file "$BK" 600 < <(awk -v a="$FIRST" -v b="$LAST" 'NR >= a && NR <= b' "$CONF")
     CREATED=()                                    # keep the block backup even if a later step fails
     info "Removing the peer from $CONF"
     NEW_TMP=$(mktemp "$WG_DIR/.wgsetup.XXXXXX")
@@ -599,7 +602,8 @@ remove_client() {
   echo
   echo "Done. Client $CNAME removed from $NAME."
   if [[ -n $FIRST ]]; then
-    echo "  The removed block is in $BK (it holds the client's preshared key)."
+    if grep -qi '^[[:space:]]*PresharedKey' "$BK"; then echo "  The removed block is in $BK (it holds the client's preshared key)."
+    else echo "  The removed block is in $BK."; fi
     echo "  To undo: sudo bash -c 'cat $BK >> $CONF && wg syncconf $NAME <(wg-quick strip $NAME)'"
   fi
   if (( LIVE && ! INLIVE )); then echo "  (it was not in the running $NAME, so nothing changed there)"; fi
@@ -607,7 +611,7 @@ remove_client() {
 }
 
 add_client() {
-  local CNAME=$1 REQ_IF=$2 HAVE_K=$3 KEY=$4 REQ_IP=$5 HAVE_E=$6 ENDPOINT=$7 HAVE_D=$8 DNS=$9 HAVE_A=${10} CALLOWED=${11}
+  local CNAME=$1 REQ_IF=$2 HAVE_K=$3 KEY=$4 REQ_IP=$5 HAVE_E=$6 ENDPOINT=$7 HAVE_D=$8 DNS=$9 HAVE_A=${10} CALLOWED=${11} WITH_PSK=${12:-0}
   local f n i
   MODE=client
 
@@ -760,7 +764,11 @@ add_client() {
   else
     printf '  %-18s %s\n' "Client keys" "your public key $KEY (the private key stays on your device)"
   fi
-  printf '  %-18s %s\n' "Preshared key" "new, added on both sides (extra protection)"
+  if (( WITH_PSK )); then
+    printf '  %-18s %s\n' "Preshared key" "new, added on both sides (-P)"
+  else
+    printf '  %-18s %s\n' "Preshared key" "none (add -P for one)"
+  fi
   printf '  %-18s %s\n' "Endpoint" "$EHOST:$EPORT  ($ENDPOINT_NOTE)"
   printf '  %-18s %s\n' "Client DNS" "${DNS:-none (-d none)}"
   if (( HAVE_A )); then
@@ -798,23 +806,28 @@ add_client() {
   STARTED=1
   umask 077
 
-  local CPRIV="" PSK
+  local CPRIV="" PSK PSK_LINE="-"
   if (( GEN )); then
     CPRIV=$(wg genkey)
     KEY=$(wg pubkey <<<"$CPRIV")
   fi
   C_PUB=$KEY
-  PSK=$(wg genpsk)
+  PSK=""
+  (( WITH_PSK )) && PSK=$(wg genpsk)
   valid_pubkey "$C_PUB" || die "wg produced an invalid key"
 
   [[ -d $WG_DIR/clients ]] || mkdir -m 700 "$WG_DIR/clients"
   [[ -d $CDIR ]] || mkdir -m 700 "$CDIR"
 
-  local PRIV_LINE=${CPRIV:-"<paste the client's private key here>"} DNS_LINE=""
+  local PRIV_LINE=${CPRIV:-"<paste the client's private key here>"} DNS_LINE="-"
   [[ -n $DNS ]] && DNS_LINE="DNS = $DNS"
+  [[ -n $PSK ]] && PSK_LINE="PresharedKey = $PSK"
   info "Writing $CFILE"
   new_file "$PFILE" 600 <<<"$C_PUB"
-  new_file "$CFILE" 600 <<EOF
+  # optional lines that are not used are "-" and dropped, so no blank lines are left
+  # (process substitution, not a pipe: new_file must run in this shell so the
+  # rollback knows about the file)
+  new_file "$CFILE" 600 < <(grep -vx -- '-' <<EOF
 # WireGuard client "$CNAME" for server $NAME, made by wg-server-setup.sh on $(date '+%Y-%m-%d %H:%M')
 [Interface]
 PrivateKey = $PRIV_LINE
@@ -823,11 +836,12 @@ $DNS_LINE
 
 [Peer]
 PublicKey = $SPUB
-PresharedKey = $PSK
+$PSK_LINE
 Endpoint = $EHOST:$EPORT
 AllowedIPs = $CALLOWED
 PersistentKeepalive = 25
 EOF
+)
 
   info "Adding the peer to $CONF"
   CONF_SIZE=$(stat -c %s "$CONF")
@@ -837,14 +851,18 @@ EOF
     echo "# Client: $CNAME (added $(date '+%Y-%m-%d') by wg-server-setup.sh)"
     echo "[Peer]"
     echo "PublicKey = $C_PUB"
-    echo "PresharedKey = $PSK"
+    [[ -n $PSK ]] && echo "PresharedKey = $PSK"
     echo "AllowedIPs = $CIP/32"
   } >>"$CONF"
 
   if (( LIVE )); then
     info "Adding the peer to the running $NAME"
     PEER_LIVE=1
-    wg set "$NAME" peer "$C_PUB" preshared-key <(printf '%s\n' "$PSK") allowed-ips "$CIP/32"
+    if [[ -n $PSK ]]; then
+      wg set "$NAME" peer "$C_PUB" preshared-key <(printf '%s\n' "$PSK") allowed-ips "$CIP/32"
+    else
+      wg set "$NAME" peer "$C_PUB" allowed-ips "$CIP/32"
+    fi
   fi
   DONE=1
   PSK=""
@@ -895,10 +913,10 @@ EOF
 # ---------------------------------------------------------------- main
 main() {
   local REQ_PORT="" REQ_ADDR="" REQ_NAME="" REQ_CLIENT="" REQ_KEY="" REQ_ENDPOINT="" REQ_DNS="" opt
-  local HAVE_C=0 HAVE_K=0 HAVE_E=0 HAVE_D=0 HAVE_A=0 REQ_ALLOWED="" DO_LIST=0 REQ_REMOVE="" HAVE_R=0
+  local HAVE_C=0 HAVE_K=0 HAVE_E=0 HAVE_D=0 HAVE_A=0 REQ_ALLOWED="" WITH_PSK=0 DO_LIST=0 REQ_REMOVE="" HAVE_R=0
   ASSUME_YES=0
 
-  while getopts ":p:i:n:c:k:e:d:a:r:lyfh" opt; do
+  while getopts ":p:i:n:c:k:e:d:a:r:lPyfh" opt; do
     case $opt in
       p) REQ_PORT=$OPTARG ;;
       i) REQ_ADDR=$OPTARG ;;
@@ -908,6 +926,7 @@ main() {
       e) REQ_ENDPOINT=$OPTARG; HAVE_E=1 ;;
       d) REQ_DNS=$OPTARG; HAVE_D=1 ;;
       a) REQ_ALLOWED=$OPTARG; HAVE_A=1 ;;
+      P) WITH_PSK=1 ;;
       l) DO_LIST=1 ;;
       r) REQ_REMOVE=$OPTARG; HAVE_R=1 ;;
       y) ASSUME_YES=1 ;;
@@ -921,8 +940,8 @@ main() {
   [[ $# -eq 0 ]] || die "unexpected argument: $1 (see -h)"
 
   (( HAVE_C + HAVE_R + DO_LIST <= 1 )) || die "use only one of -c, -r and -l at a time (see -h)"
-  if (( ! HAVE_C )) && (( HAVE_K || HAVE_E || HAVE_D || HAVE_A )); then
-    die "-k, -e, -d and -a are only used with -c CLIENT (see -h)"
+  if (( ! HAVE_C )) && (( HAVE_K || HAVE_E || HAVE_D || HAVE_A || WITH_PSK )); then
+    die "-k, -e, -d, -a and -P are only used with -c CLIENT (see -h)"
   fi
   if (( DO_LIST )); then
     [[ -z $REQ_PORT$REQ_ADDR$REQ_NAME ]] || die "-l takes no other options (see -h)"
@@ -941,7 +960,7 @@ main() {
     [[ -z $REQ_PORT ]] || die "-p is for server setup. With -c, set the endpoint port with -e HOST:PORT"
     is_root || die "run as root, e.g. sudo $0 -c $REQ_CLIENT"
     take_lock
-    add_client "$REQ_CLIENT" "$REQ_NAME" "$HAVE_K" "$REQ_KEY" "$REQ_ADDR" "$HAVE_E" "$REQ_ENDPOINT" "$HAVE_D" "$REQ_DNS" "$HAVE_A" "$REQ_ALLOWED"
+    add_client "$REQ_CLIENT" "$REQ_NAME" "$HAVE_K" "$REQ_KEY" "$REQ_ADDR" "$HAVE_E" "$REQ_ENDPOINT" "$HAVE_D" "$REQ_DNS" "$HAVE_A" "$REQ_ALLOWED" "$WITH_PSK"
     return
   fi
 

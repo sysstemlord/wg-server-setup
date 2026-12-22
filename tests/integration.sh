@@ -149,6 +149,11 @@ if (( HAVE_DOCKER )) && docker run -d --rm --name wgit busybox sh -c 'while true
   docker rm -f wgit >/dev/null 2>&1
 else note "Docker container check skipped"; fi
 cdown phone
+t "default: no preshared key on either side" bash -c "! grep -qi presharedkey $W/clients/wg0/phone.conf && wg show wg0 preshared-keys | grep -F \"\$(cat $W/clients/wg0/phone.pub)\" | grep -q '(none)'"
+qrun -c strong -n wg0 -e $EP -d none -P -y; t "-P client add exits 0" test $? -eq 0
+t "-P: preshared key in the client file and live on the server" bash -c "k=\$(sed -n 's/^PresharedKey = //p' $W/clients/wg0/strong.conf); [[ -n \$k ]] && wg show wg0 preshared-keys | grep -qF \"\$k\""
+cp $W/clients/wg0/strong.conf "$WORK/strong.src"; cup "$WORK/strong.src" strong
+t "-P client has internet through the tunnel" cnet; cdown strong
 qrun -c auto -n wg0 -d none -y
 note "auto-detected $(grep '^Endpoint' $W/clients/wg0/auto.conf 2>/dev/null)"
 t "auto endpoint is not the local private address" bash -c "grep -q '^Endpoint' $W/clients/wg0/auto.conf && ! grep -q '${OUT_CIDR%/*}:' $W/clients/wg0/auto.conf"
