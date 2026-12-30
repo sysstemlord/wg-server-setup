@@ -212,3 +212,17 @@ sudo WG_INTEGRATION_DISPOSABLE=yes bash tests/integration.sh
 `tests/integration.sh` runs the script for real: it installs WireGuard, creates interfaces, enables ufw and changes iptables and sysctl, then checks real client traffic through a network namespace (with Docker's `FORWARD DROP` policy, with and without ufw), the firewall hooks, rollbacks, `SaveConfig = true`, removing and restoring clients, and the ufw edge cases. **Run it only on a throwaway Debian/Ubuntu VM or a CI runner**; it refuses to start without `WG_INTEGRATION_DISPOSABLE=yes`.
 
 Both test suites run automatically on GitHub Actions for every push (`.github/workflows/tests.yml`): the unit tests, and the integration tests on Ubuntu 22.04 and 24.04. Two things are still checked by hand on a VM: a reboot, and ufw with a translated (non-English) output.
+
+## Suspended clients
+
+The MCP gateway temporarily disables a client by encoding its original
+peer block in a `# mcp-disabled` comment. Ordinary WireGuard tools ignore
+the comment. Earlier script versions could allocate that address to a new
+device while the original client was offline.
+
+Use `-l` to see suspended clients. New clients skip their addresses,
+cannot reuse their names on that interface or their keys on any interface.
+Restore a suspended client through the gateway before regular removal.
+Malformed suspension records block allocation to avoid conflicting changes.
+The encoded blocks can contain a preshared key. Protect the server config
+and backups exactly as before. No gateway installation is required.

@@ -705,5 +705,27 @@ run -P -y
 check "-P without -c refused" "[[ $RC -ne 0 ]] && grep -q 'only used with -c' $T/out"
 
 echo
+echo "== suspended client compatibility"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820
+skey=$(head -c32 /dev/urandom | base64)
+psk=$(head -c32 /dev/urandom | base64)
+encoded=$(printf '# Client: laptop (added 2026-01-01 by wg-server-setup.sh)\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = 10.8.0.3/32\n' "$skey" "$psk" | base64 -w0)
+echo "# mcp-disabled $encoded" >>"$WG_DIR/wg0.conf"
+run -l
+check "list suspended client without secret" "[[ $RC == 0 ]] && grep -q 'laptop .*10.8.0.3/32 .*suspended' $T/out && ! grep -qF '$psk' $T/out"
+run -c laptop -y
+check "suspended name reserved" "[[ $RC != 0 ]] && grep -q suspended $T/out"
+run -c other -k "$skey" -y
+check "suspended key reserved" "[[ $RC != 0 ]] && grep -q 'already used' $T/out"
+run -c other -i 10.8.0.3 -y
+check "suspended address reserved" "[[ $RC != 0 ]] && grep -q 'already used' $T/out"
+run -c other -y
+check "auto allocation skips suspended address" "[[ $RC == 0 ]] && grep -q 'Address = 10.8.0.4/32' $WG_DIR/clients/wg0/other.conf"
+run -r laptop -n wg0 -y
+check "cannot delete suspended client" "[[ $RC != 0 ]] && grep -q suspended $T/out"
+echo '# mcp-disabled invalid' >>"$WG_DIR/wg0.conf"
+run -c another -y
+check "malformed suspension fails closed" "[[ $RC != 0 ]] && grep -q 'invalid suspended' $T/out"
+
 echo "RESULT: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

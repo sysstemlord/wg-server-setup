@@ -467,6 +467,32 @@ client_name_of() {
   return 1
 }
 
+# Gateway suspensions encode the original stanza inside one comment.
+# Decode only as data. Never output the stanza or the optional shared key.
+suspended_clients() {
+  local line block name key ip
+  local -a fields
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line == '# mcp-disabled '* ]] || continue
+    block=$(printf '%s' "${line#\# mcp-disabled }" | base64 -d 2>/dev/null) || return 1
+    mapfile -t fields <<<"$block"
+    [[ ${fields[0]} =~ ^#\ Client:\ ([A-Za-z0-9][A-Za-z0-9_.-]{0,31})(\ \(added\ [0-9-]+\ by\ wg-server-setup\.sh\))?$ ]] || return 1
+    name=${BASH_REMATCH[1]}
+    [[ ${fields[1]-} == '[Peer]' && ${fields[2]-} == 'PublicKey = '* ]] || return 1
+    key=${fields[2]#PublicKey = }
+    valid_pubkey "$key" || return 1
+    case ${#fields[@]} in
+      4) ;;
+      5) [[ ${fields[3]} =~ ^PresharedKey\ =\ [A-Za-z0-9+/]{43}=$ ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+    [[ ${fields[-1]} == 'AllowedIPs = '*/32 ]] || return 1
+    ip=${fields[-1]#AllowedIPs = }; ip=${ip%/32}
+    valid_ip "$ip" || return 1
+    printf '%s %s %s\n' "$name" "$key" "$ip"
+  done <"$1"
+}
+
 list_clients() {
   local n f first key nm ips hs now live st i
   command -v wg >/dev/null || die "WireGuard is not installed. Set up a server first: sudo ./wg-server-setup.sh"
@@ -499,6 +525,13 @@ list_clients() {
       [[ -e $WG_DIR/clients/$n/$nm.conf ]] && fl="  (config file on server)"
       printf '    %-20s %-18s %-12s %s%s\n' "$nm" "$ips" "${key:0:10}..." "$st" "$fl"
     done < <(peer_blocks "$f")
+    local suspended
+    suspended=$(suspended_clients "$f") || die "invalid suspended client in $f"
+    while read -r nm key ips; do
+      [[ -n $nm ]] || continue
+      any=1
+      printf '    %-20s %-18s %-12s suspended (MCP)\n' "$nm" "$ips/32" "${key:0:10}..."
+    done <<<"$suspended"
     (( any )) || echo "    (no clients)"
   done
 }
@@ -534,6 +567,11 @@ remove_client() {
   fi
 
   local CONF=$WG_DIR/$NAME.conf CDIR=$WG_DIR/clients/$NAME
+  local suspended
+  suspended=$(suspended_clients "$CONF") || die "invalid suspended client in $CONF"
+  if awk -v c="$CNAME" '$1==c {found=1} END {exit !found}' <<<"$suspended"; then
+    die "client is suspended by MCP; resolve the suspension before removal"
+  fi
   # the client's key: from its comment-tagged block, else from its .pub file
   local KEY="" FIRST="" LAST="" COUNT
   read -r FIRST LAST KEY < <(peer_blocks "$CONF" | awk -v c="$CNAME" '$4 == c {print $1, $2, $3; exit}') || true
@@ -640,6 +678,18 @@ add_client() {
   local SPRE=${SADDR#*/} NS NE
   cidr_range "$SADDR"; NS=$RS; NE=$RE
   local TAKEN=() v
+  local suspended nm pub addr suspended_keys=""
+  for f in "$WG_DIR"/*.conf; do
+    [[ -f $f ]] || continue
+    suspended=$(suspended_clients "$f") || die "invalid suspended client in $f"
+    while read -r nm pub addr; do
+      [[ -n $nm ]] || continue
+      suspended_keys+="$pub"$'\n'
+      [[ $f == "$CONF" ]] || continue
+      [[ $nm != "$CNAME" ]] || die "client $CNAME is suspended by MCP"
+      TAKEN+=("$(ip2int "$addr") $(ip2int "$addr")")
+    done <<<"$suspended"
+  done
   while read -r v; do     # the server's own address(es): just the host part
     valid_ip "${v%/*}" && TAKEN+=("$(ip2int "${v%/*}") $(ip2int "${v%/*}")")
   done < <(conf_values "$CONF" Address)
@@ -674,7 +724,7 @@ add_client() {
   local SPUB GEN=1 all_keys
   SPUB=$(server_pubkey "$NAME") || true
   [[ -n $SPUB ]] || die "could not read $NAME's own public key (no PrivateKey in $CONF and no $NAME.pub)"
-  all_keys=$( { for f in "$WG_DIR"/*.conf; do [[ -e $f ]] && conf_values "$f" PublicKey; done
+  all_keys=$( { printf '%s\n' "$suspended_keys"; for f in "$WG_DIR"/*.conf; do [[ -e $f ]] && conf_values "$f" PublicKey; done
                wg show all peers 2>/dev/null | awk '{print $2}'
                for f in "$WG_DIR"/*.conf; do [[ -e $f ]] && server_pubkey "$(basename "$f" .conf)"; done
              } 2>/dev/null | sort -u)
