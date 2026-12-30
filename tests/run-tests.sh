@@ -3,6 +3,8 @@
 # systemctl/sysctl/wg). No real network, firewall or WireGuard is touched.
 set -uo pipefail
 SCRIPT=${1:-$(cd "$(dirname "$0")/.." && pwd)/wg-server-setup.sh}
+TEST_ROOT=$(mktemp -d /tmp/wgtest.XXXXXX) || exit 1
+trap 'rm -rf -- "$TEST_ROOT"' EXIT
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); echo "  PASS  $1"; }
 bad()  { FAIL=$((FAIL+1)); echo "  FAIL  $1"; }
@@ -10,7 +12,7 @@ check(){ if eval "$2"; then ok "$1"; else bad "$1   [$2]"; fi; }
 
 # ---- scenario builder -------------------------------------------------------
 new_scenario() {
-  T=$(mktemp -d /tmp/wgtest.XXXXXX)
+  T=$(mktemp -d "$TEST_ROOT/scenario.XXXXXX") || exit 1
   mkdir -p "$T/wg" "$T/sysctl.d" "$T/fake" "$T/bin" "$T/sys"
   # system tools, minus the ones that are faked or must look missing, so the
   # result does not depend on what the test machine has installed
@@ -704,5 +706,4 @@ check "-P without -c refused" "[[ $RC -ne 0 ]] && grep -q 'only used with -c' $T
 
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
-rm -rf /tmp/wgtest.* 2>/dev/null
 [[ $FAIL -eq 0 ]]
