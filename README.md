@@ -258,3 +258,19 @@ Mutations skip interactive confirmation and suppress normal output.
 Authentication, approval, input checks and auditing belong to the wrapper.
 The normal CLI retains its existing confirmation and firewall behavior.
 This interface works independently of the suspended-client listing change.
+
+### Upgrading an existing server
+
+Back up the previous script and the live interface's configuration in a
+root-only directory. Verify the pinned SHA-256, then replace the manual
+and helper copies under the shared lock. Updating the script does not
+require running server initialization, restarting the interface, or
+rewriting peer blocks. Query inventory first and compare the live routes
+and saved configuration against the baseline. Older peer blocks without
+a `# Client:` label may appear only in the live inventory; an existing
+client public-key record can supply a name. Do not automatically rewrite
+or adopt unlabelled peer blocks for management.
+
+To revert, stop the gateway helper and restore the previous manual script
+under the lock. An older script cannot safely manage newer suspended
+records; review and reconcile those records before downgrading.
