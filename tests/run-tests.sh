@@ -55,6 +55,7 @@ EOF
 #!/bin/bash
 F=${FAKE:?}
 if [[ $1 == status ]]; then
+  touch "$F/ufw-probed"
   if [[ -n ${FAKE_UFW_GERMAN:-} && ${LC_ALL:-} != C ]]; then sed 's/^Status: active/Status: aktiv/; s/ALLOW/ERLAUBEN/' "$F/ufw_status"; else cat "$F/ufw_status"; fi
   exit 0
 fi
@@ -737,7 +738,7 @@ gateway_run() {
 }
 gkey=$(head -c32 /dev/urandom | base64)
 gateway_run - wg0 add tablet "$gkey" 10.8.0.9 vpn.example.com:51820
-check "gateway add is silent with no firewall edits" "[[ $RC == 0 && ! -s $T/out && -f $WG_DIR/clients/wg0/tablet.pub ]] && ! grep -Eq 'ufw (allow|route)|apt-get' $FAKE/log"
+check "gateway add skips firewall probes and edits" "[[ $RC == 0 && ! -s $T/out && ! -e $FAKE/ufw-probed && -f $WG_DIR/clients/wg0/tablet.pub ]] && ! grep -Eq 'ufw (allow|route)|apt-get' $FAKE/log"
 gateway_run - wg0 inventory
 check "gateway inventory contains the named client" "grep -q 'tablet 10.8.0.9/32' $T/out"
 gateway_run - wg0 remove tablet

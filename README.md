@@ -243,7 +243,7 @@ or the script to expose it.
 - inventory emits active peer block rows (first line, last line, public
   key, name, allowed IPs). Suspensions are separate server comments.
 - add takes name, device public key, IPv4 address and explicit endpoint.
-  It cannot generate a key pair, change UFW rules or discover the endpoint
+  It cannot generate a key pair, probe or edit the firewall, or discover the endpoint
   through a public web service. The caller handles firewall readiness.
 - remove takes one name. The wrapper must match the expected public key
   under the same lock before invoking removal.

@@ -785,13 +785,13 @@ add_client() {
   fi
   local SAVECFG=0
   conf_values "$CONF" SaveConfig | grep -qix true && SAVECFG=1
-  local FWD_WARN=0
-  if ! grep -qiE '^[[:space:]]*Post(Up|Down)[[:space:]]*=.*FORWARD' "$CONF" && ! ufw_active \
+  local FWD_WARN=0 CLIENT_FIREWALL=${13:-1}
+  if (( CLIENT_FIREWALL )) && ! grep -qiE '^[[:space:]]*Post(Up|Down)[[:space:]]*=.*FORWARD' "$CONF" && ! ufw_active \
      && iptables -S FORWARD 2>/dev/null | grep -qx -- '-P FORWARD DROP'; then FWD_WARN=1; fi
   # ufw enabled after this interface was set up: its rules are missing (R3-2)
   local MISS_P=0 MISS_R=0 UFW_FIX=0 CSUB
   CSUB="$(int2ip "$NS")/$SPRE"
-  if [[ ${CLIENT_FIREWALL:-1} == 1 ]] && ufw_active; then
+  if (( CLIENT_FIREWALL )) && ufw_active; then
     ufw_port_allowed "$SPORT" || MISS_P=1
     ufw_route_allowed "$NAME" || MISS_R=1
   fi
@@ -978,14 +978,13 @@ gateway_client() (
     flock -n "$fd" || die "lock unavailable"
   fi
   ASSUME_YES=1
-  local CLIENT_FIREWALL=0
   case $action in
     inventory)
       [[ $# == 0 ]] || die "inventory takes no arguments"
       peer_blocks "$WG_DIR/$iface.conf" ;;
     add)
       [[ $# == 4 && -n $2 && -n $3 && -n $4 ]] || die "expected name, public key, IP and endpoint"
-      add_client "$1" "$iface" 1 "$2" "$3" 1 "$4" 0 "" 0 "" 0 >/dev/null ;;
+      add_client "$1" "$iface" 1 "$2" "$3" 1 "$4" 0 "" 0 "" 0 0 >/dev/null ;;
     remove)
       [[ $# == 1 ]] || die "expected name"
       remove_client "$1" "$iface" >/dev/null ;;
