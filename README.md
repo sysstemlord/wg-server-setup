@@ -30,11 +30,17 @@ sudo bash wg-server-setup.sh -r laptop
 
 ### Verified download
 
+For gateway compatibility use the pinned revision below on both the manual
+and gateway paths. The quick start above tracks main, which can differ.
+Avoid rolling back while clients are suspended. Older versions ignore
+those reservations. The simulated suite uses a private temporary directory
+per run so concurrent checks cannot delete each other’s fixtures.
+
 To be sure you run exactly the reviewed version, download it from a fixed commit and check its SHA-256:
 
 ```bash
-curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/9ab8b82e8cae2f296210f510fdc87b032b1eacf4/wg-server-setup.sh
-echo "ce41090b291dd723bb4992477523a7c71ea7fb6bb371a1a517f21cf70cad9d48  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
+curl -fsSLo wg-server-setup.sh https://raw.githubusercontent.com/sysstemlord/wg-server-setup/e15c9234f19ddabf6de79a5162cae25b5465ee5e/wg-server-setup.sh
+echo "b66921635d24b713b200d5b267750ae9fe49d0401034d0050defd422cdc38454  wg-server-setup.sh" | sha256sum -c && sudo bash wg-server-setup.sh
 ```
 
 ## Server setup
