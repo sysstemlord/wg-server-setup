@@ -226,3 +226,29 @@ Restore a suspended client through the gateway before regular removal.
 Malformed suspension records block allocation to avoid conflicting changes.
 The encoded blocks can contain a preshared key. Protect the server config
 and backups exactly as before. No gateway installation is required.
+
+## Local gateway integration
+
+The optional source-only function `gateway_client FD IFACE ACTION [args...]`
+lets a trusted local root helper reuse client operations without redefining
+the script's firewall or locking functions. Run each call in a fresh Bash
+process with WG_SETUP_SOURCE_ONLY=1 and a clean environment. This is an
+internal interface for a trusted wrapper. Never grant sudo access to bash
+or the script to expose it.
+
+- FD is a previously opened descriptor for /run/wg-server-setup.lock.
+  The script verifies the file identity and acquires the same exclusive
+  lock. Pass a dash for a standalone locked operation.
+- IFACE must be an existing wg0 through wg99 server configuration.
+- inventory emits active peer block rows (first line, last line, public
+  key, name, allowed IPs). Suspensions are separate server comments.
+- add takes name, device public key, IPv4 address and explicit endpoint.
+  It cannot generate a key pair, change UFW rules or discover the endpoint
+  through a public web service. The caller handles firewall readiness.
+- remove takes one name. The wrapper must match the expected public key
+  under the same lock before invoking removal.
+
+Mutations skip interactive confirmation and suppress normal output.
+Authentication, approval, input checks and auditing belong to the wrapper.
+The normal CLI retains its existing confirmation and firewall behavior.
+This interface works independently of the suspended-client listing change.

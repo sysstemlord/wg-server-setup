@@ -791,7 +791,7 @@ add_client() {
   # ufw enabled after this interface was set up: its rules are missing (R3-2)
   local MISS_P=0 MISS_R=0 UFW_FIX=0 CSUB
   CSUB="$(int2ip "$NS")/$SPRE"
-  if ufw_active; then
+  if [[ ${CLIENT_FIREWALL:-1} == 1 ]] && ufw_active; then
     ufw_port_allowed "$SPORT" || MISS_P=1
     ufw_route_allowed "$NAME" || MISS_R=1
   fi
@@ -961,6 +961,38 @@ EOF
 }
 
 # ---------------------------------------------------------------- main
+# Restricted source-only entry point. One operation per process. Callers
+# holding the CLI lock may pass its open descriptor to keep a transaction
+# locked across validation, mutation and verification.
+gateway_client() (
+  [[ ${WG_SETUP_SOURCE_ONLY:-} == 1 && $# -ge 3 ]] || die "expected lock descriptor, interface and action"
+  is_root || die "root required"
+  local fd=$1 iface=$2 action=$3
+  shift 3
+  [[ $iface =~ ^wg[0-9]{1,2}$ && -f $WG_DIR/$iface.conf ]] || die "invalid server interface"
+  command -v flock >/dev/null || die "flock required"
+  if [[ $fd == - ]]; then
+    take_lock
+  else
+    [[ $fd =~ ^[0-9]+$ && /proc/self/fd/$fd -ef $LOCK_FILE ]] || die "incorrect lock descriptor"
+    flock -n "$fd" || die "lock unavailable"
+  fi
+  ASSUME_YES=1
+  local CLIENT_FIREWALL=0
+  case $action in
+    inventory)
+      [[ $# == 0 ]] || die "inventory takes no arguments"
+      peer_blocks "$WG_DIR/$iface.conf" ;;
+    add)
+      [[ $# == 4 && -n $2 && -n $3 && -n $4 ]] || die "expected name, public key, IP and endpoint"
+      add_client "$1" "$iface" 1 "$2" "$3" 1 "$4" 0 "" 0 "" 0 >/dev/null ;;
+    remove)
+      [[ $# == 1 ]] || die "expected name"
+      remove_client "$1" "$iface" >/dev/null ;;
+    *) die "unsupported client operation" ;;
+  esac
+)
+
 main() {
   local REQ_PORT="" REQ_ADDR="" REQ_NAME="" REQ_CLIENT="" REQ_KEY="" REQ_ENDPOINT="" REQ_DNS="" opt
   local HAVE_C=0 HAVE_K=0 HAVE_E=0 HAVE_D=0 HAVE_A=0 REQ_ALLOWED="" WITH_PSK=0 DO_LIST=0 REQ_REMOVE="" HAVE_R=0

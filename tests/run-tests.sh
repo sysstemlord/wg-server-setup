@@ -727,5 +727,27 @@ echo '# mcp-disabled invalid' >>"$WG_DIR/wg0.conf"
 run -c another -y
 check "malformed suspension fails closed" "[[ $RC != 0 ]] && grep -q 'invalid suspended' $T/out"
 
+echo "== gateway entry point"
+new_scenario; existing_wg wg0 10.8.0.1/24 51820
+echo "Status: active" >"$FAKE/ufw_status"
+gateway_run() {
+  PATH="$T/bin:$T/sys" FAKE="$FAKE" WG_SETUP_TEST=1 WG_SETUP_SOURCE_ONLY=1 WG_DIR="$WG_DIR" \
+    SYSCTL_DIR="$SYSCTL_DIR" bash -c 'source "$1"; shift; gateway_client "$@"' _ "$SCRIPT" "$@" >"$T/out" 2>&1
+  RC=$?
+}
+gkey=$(head -c32 /dev/urandom | base64)
+gateway_run - wg0 add tablet "$gkey" 10.8.0.9 vpn.example.com:51820
+check "gateway add is silent with no firewall edits" "[[ $RC == 0 && ! -s $T/out && -f $WG_DIR/clients/wg0/tablet.pub ]] && ! grep -Eq 'ufw (allow|route)|apt-get' $FAKE/log"
+gateway_run - wg0 inventory
+check "gateway inventory contains the named client" "grep -q 'tablet 10.8.0.9/32' $T/out"
+gateway_run - wg0 remove tablet
+check "gateway remove succeeds silently" "[[ $RC == 0 && ! -s $T/out && ! -e $WG_DIR/clients/wg0/tablet.pub ]]"
+gateway_run - wg0 add laptop "" 10.8.0.5 vpn.example.com:51820
+check "gateway never generates keys" "[[ $RC != 0 && ! -e $WG_DIR/clients/wg0/laptop.conf ]]"
+gateway_run 1 wg0 inventory
+check "gateway rejects unrelated descriptor" "[[ $RC != 0 ]]"
+gateway_run - wg0 setup
+check "gateway refuses server setup" "[[ $RC != 0 ]]"
+
 echo "RESULT: $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]
